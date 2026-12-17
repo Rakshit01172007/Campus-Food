@@ -133,7 +133,7 @@ export function OutletPage({ outlet, state, address, cart, change, go, send, buy
           <div><span className={d.veg ? "veg-mark" : "nonveg-mark"} aria-label={d.veg ? "Vegetarian" : "Non-vegetarian"} role="img" />
             <h3>{d.name}</h3><strong>{money(d.price)}</strong>
             {d.ingredients && <p>{d.ingredients}</p>}
-            {d.protein !== undefined && <small className="positive">{d.protein}g protein · {d.calories} kcal · demo estimate</small>}</div>
+            {d.protein !== undefined && d.calories !== undefined && <small className="positive">{d.protein}g protein · {d.calories} kcal · demo estimate</small>}</div>
           <div className="menu-add"><div className="menu-photo"><FoodImage food={d.image} alt={d.name} /></div>
             <Quantity name={d.name} disabled={d.stock <= (cart?.outlet === outlet.id ? cart.items.find(i => i.id === d.id)?.qty ?? 0 : 0)}
               qty={cart?.outlet === outlet.id ? cart.items.find(i => i.id === d.id)?.qty ?? 0 : 0} set={qty => change(outlet.id, d.id, qty)} /></div>

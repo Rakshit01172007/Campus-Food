@@ -38,10 +38,13 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
 }) {
   const [mode, setMode] = useState<Mode>(() => outlet?.modes.includes("Delivery") && address ? "Delivery" : outlet?.modes[0] === "Delivery" ? "Pickup" : outlet?.modes[0] ?? "Pickup");
   const [coupon, setCoupon] = useState(false);
+  const [rewardId, setRewardId] = useState("");
   const [pickupTime, setPickupTime] = useState("As soon as ready");
   const [draftId, setDraftId] = useState<string>();
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState("");
+  const [roadEstimate, setRoadEstimate] = useState<{ address: Address; label: string }>();
+  const [estimating, setEstimating] = useState(false);
   const [paidProof, setPaidProof] = useState<{ id: string; payload: GatewayPayload }>();
   const guard = useRef(false);
   const dedupe = useRef({ key: "", payload: "" });
@@ -50,10 +53,28 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
     return item ? [{ ...item, qty: l.qty }] : [];
   });
   const subtotal = plan?.price ?? lines.reduce((sum, l) => sum + l.price * l.qty, 0);
-  const bill = billFor(subtotal, mode, coupon ? OFFER : undefined, !!plan);
+  const rewards = (state.rewards ?? []).filter(reward => !reward.redeemed && (!reward.outlet || reward.outlet === outlet?.id));
+  const reward = !plan ? rewards.find(option => option.id === rewardId && subtotal >= option.minimum) : undefined;
+  const rewardDiscount = reward?.offer === "Discount" ? Math.max(0, Math.min(reward.amount, subtotal - 1)) : undefined;
+  const bill = billFor(subtotal, mode, coupon && !reward ? OFFER : undefined, !!plan, rewardDiscount);
   if (!outlet || (!plan && !lines.length)) return <main className="page-shell"><Empty title="Your cart is empty" text="Add a dish from any campus outlet to start."><button className="primary" onClick={() => go("directory")}>Browse food</button></Empty></main>;
-  const available = !!state.actor && (mode !== "Delivery" || canDeliver(outlet, address));
-  const purchase = { outlet: outlet.id, items: plan ? [] : cart?.items ?? [], planId: plan?.id, mode, address: address ?? undefined, pickupTime, coupon: coupon ? OFFER : undefined };
+  const available = !!state.actor && state.payments !== "Unavailable" && (mode !== "Delivery" || canDeliver(outlet, address));
+  const purchase = { outlet: outlet.id, items: plan ? [] : cart?.items ?? [], planId: plan?.id, mode,
+    address: address ?? undefined, pickupTime, coupon: coupon && !reward ? OFFER : undefined, reward: reward?.id };
+
+  async function estimateRoadTrip() {
+    if (!address || !outlet) return;
+    setEstimating(true);
+    try {
+      const params = new URLSearchParams({ mode: "route", lat: String(address.lat), lng: String(address.lng), outlet: outlet.id });
+      const response = await fetch("/api/location?" + params, { signal: AbortSignal.timeout(10_000) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message);
+      setRoadEstimate({ address, label: `${(data.meters / 1000).toFixed(1)} km · about ${data.minutes} min by road · Google Maps` });
+    } catch {
+      setRoadEstimate({ address, label: "Road estimate unavailable. Campus delivery eligibility still applies." });
+    } finally { setEstimating(false); }
+  }
 
   async function finalize(id: string, payload?: GatewayPayload) {
     const result = await send("complete", { id, paymentId: payload?.razorpay_payment_id, signature: payload?.razorpay_signature });
@@ -71,8 +92,9 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
       const payload = JSON.stringify(purchase);
       if (dedupe.current.payload !== payload) dedupe.current = { key: crypto.randomUUID(), payload };
       const result = await send("prepare", { key: dedupe.current.key, purchase });
-      const draft = result?.draft as { id: string; gateway?: string; bill: { total: number } } | undefined;
-      if (!draft) return;
+      const draft = result?.draft as { id: string; gateway?: string; completed?: string; bill: { total: number } } | undefined;
+      if (!draft) { dedupe.current = { key: "", payload: "" }; return; }
+      if (draft.completed) { done(draft.completed, !!plan); return; }
       if (!draft.gateway) { setDraftId(draft.id); return; }
       const Razorpay = await getGateway();
       const checkout = new Razorpay({
@@ -93,7 +115,7 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
   }
   return <main className="page-shell checkout-page">
     <button className="text-link back" onClick={() => go("outlet/" + outlet.id)}><ArrowLeft size={17} /> {outlet.name}</button>
-    <header className="page-title"><h1>{plan ? "Membership checkout" : "Your cart"}</h1><p>{outlet.name} · {state.payments === "Simulated" ? "Simulated payment" : "Razorpay Test Mode"}</p></header>
+    <header className="page-title"><h1>{plan ? "Membership checkout" : "Your cart"}</h1><p>{outlet.name} · {state.payments === "Simulated" ? "Simulated payment" : state.payments === "Unavailable" ? "Payments unavailable" : "Razorpay Test Mode"}</p></header>
     <div className="checkout-grid">
       <div className="checkout-content">
         <section className="panel"><h2>{plan ? plan.name : "Your items"}</h2>
@@ -106,15 +128,25 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
             <button className="text-link" onClick={() => { locate(); setDraftId(undefined); }}>{address ? "Change" : "Select"}</button></div>
             : <div className="delivery-choice"><MapPin size={20} /><div><strong>{outlet.area} · simulated outlet</strong><p>{mode === "Dine-in" ? "Meal service at the outlet" : "Collect at the outlet counter"}</p></div></div>}
           {!plan && mode === "Pickup" && <label className="field">Pickup time<select value={pickupTime} onChange={e => { setPickupTime(e.target.value); setDraftId(undefined); }}><option>As soon as ready</option><option>In 30–45 minutes</option><option>In 45–60 minutes</option></select></label>}
+          {process.env.NEXT_PUBLIC_GOOGLE_MAPS_ENABLED === "true" && mode === "Delivery" && address && canDeliver(outlet, address) && <div>
+            <button className="text-link" disabled={estimating} onClick={estimateRoadTrip}>{estimating ? "Checking route…" : "Estimate road distance and time"}</button>
+            {roadEstimate?.address === address && <p role="status" className="small muted">{roadEstimate.label}</p>}
+          </div>}
         </section>
         <section className="panel"><h2>Payment method</h2><div className="payment-choice"><IndianRupee size={21} /><div><strong>{state.payments === "Simulated" ? "Campus demo payment" : "Razorpay Test Checkout"}</strong>
-          <p>{state.payments === "Simulated" ? "No money is charged. Confirming records a clearly labelled demo order." : "Razorpay test credentials are configured. Test transactions only."}</p></div><span className="badge">Selected</span></div></section>
-        {!plan && <section className="panel"><h2>Offers</h2><div className="row offer-row"><TicketCheck size={20} /><div><strong>{OFFER}</strong><p>₹30 off food orders of ₹149 or more.</p></div><button className="text-link" disabled={subtotal < 149} onClick={() => { setCoupon(!coupon); setDraftId(undefined); }}>{coupon && subtotal >= 149 ? "Remove" : "Apply"}</button></div></section>}
+          <p>{state.payments === "Simulated" ? "No money is charged. Confirming records a demo order." : state.payments === "Unavailable" ? "Ask the campus team to configure Razorpay Test Mode." : "Test transactions only."}</p></div></div></section>
+        {!plan && <section className="panel"><h2>Offers</h2><div className="row offer-row"><TicketCheck size={20} /><div><strong>{OFFER}</strong><p>₹30 off food orders of ₹149 or more.</p></div><button className="text-link" disabled={subtotal < 149 || working || !!paidProof} onClick={() => { setCoupon(!coupon); setRewardId(""); setDraftId(undefined); }}>{coupon && subtotal >= 149 ? "Remove" : "Apply"}</button></div>
+          {!!rewards.length && <label className="field">Student reward<select value={rewardId} disabled={working || !!paidProof} onChange={event => { setRewardId(event.target.value); setCoupon(false); setDraftId(undefined); }}>
+            <option value="">Choose a reward</option>
+            {rewards.map(option => <option key={option.id} value={option.id} disabled={subtotal < option.minimum}>{option.name} · {option.offer === "Discount" ? money(option.amount) + " off" : option.dishName} · min {money(option.minimum)}</option>)}
+          </select></label>}
+          {reward?.offer === "Add-on" && <p>Complimentary item: {reward.dishName}</p>}
+        </section>}
       </div>
       <aside className="panel receipt">
         <h2>Bill details</h2><BillRows bill={bill} />
         {message && <p role="status" className="notice">{message}</p>}
-        {!state.actor && <button className="outline full" onClick={() => go("profile")}>Choose a student demo account</button>}
+        {!state.actor && <button className="outline full" onClick={() => go("profile")}>Sign in to check out</button>}
         {draftId && <p className="notice">Review your total, then confirm the simulated payment.</p>}
         <div className="pay-bar"><span><strong>{money(bill.total)}</strong><small>{state.payments === "Simulated" ? "Demo total" : "Test total"}</small></span>
           <button className="pay" onClick={pay} disabled={!available || working}>
@@ -139,7 +171,8 @@ export function Orders({ state, id, go }: { state: Snapshot; id?: string; go: Na
         {order.rider && <p><strong>{order.rider}</strong></p>}
         {order.address && <p>{order.address.label}</p>}{order.pickupTime && order.mode === "Pickup" && <p>{order.pickupTime}</p>}
       </div>
-      <div className="panel"><h2>Receipt</h2>{order.lines.map(l => <p key={l.id}>{l.qty} × {l.name}</p>)}<BillRows bill={order.bill} /><p>{order.payment} payment · {order.reference}</p></div>
+      <div className="panel"><h2>Receipt</h2>{order.lines.map(l => <p key={l.id + l.name}>{l.qty} × {l.name}</p>)}<BillRows bill={order.bill} /><p>{order.payment} payment · {order.reference}</p>
+        <button className="outline" onClick={() => window.print()}>Print receipt</button></div>
     </main>;
   }
   return <main className="page-shell narrow"><header className="page-title"><h1>My orders</h1><p>Receipts and tracking for your food orders.</p></header>

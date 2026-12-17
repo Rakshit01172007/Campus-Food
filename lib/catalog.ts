@@ -42,6 +42,7 @@ export function canDeliver(outlet: Outlet, address: Address | null) {
 
 const mealSlots = (group: string): Slot[] => {
   if (/breakfast/i.test(group)) return ["Breakfast"];
+  if (["Thalis & rice", "Curries & sabzi", "Extras"].includes(group)) return ["Lunch", "Dinner"];
   if (/^lunch/i.test(group)) return ["Lunch"];
   if (/^dinner/i.test(group)) return ["Dinner"];
   return ["Breakfast", "Lunch", "Dinner"];
@@ -71,6 +72,9 @@ export const CATALOG = [
     dish("paneer", "Paneer Masala", "Curries & sabzi", 95), dish("kadhi-pakora", "Kadhi Pakora", "Curries & sabzi", 59),
     dish("soya-masala", "Soya Masala", "Curries & sabzi", 69),
     dish("paratha", "Aloo Paratha", "Breakfast", 45, "paratha"), dish("poha", "Poha", "Breakfast", 35, "poha"),
+    dish("upma", "Vegetable Upma", "Breakfast", 39), dish("idli", "Idli & Coconut Chutney", "Breakfast", 45),
+    dish("ajwain-chilla", "Ajwain Besan Chilla", "Breakfast", 49), dish("vada", "Medu Vada & Sambar", "Breakfast", 49),
+    dish("daliya", "Vegetable Daliya", "Breakfast", 39),
     dish("roti", "Roti", "Extras", 12), dish("rice", "Steamed Rice", "Extras", 39),
   ] }),
   createOutlet({ id: "fitclub-kitchen", name: "FitClub Kitchen", type: "FitMeals", lat: 30.2646, lng: 77.9978, area: "Society Area", cuisine: "Protein bowls · Indian", rating: 4.7, minutes: 29, image: "paneer-bowl", hours: "8 am – 9 pm", plans: [
@@ -86,11 +90,18 @@ export const CATALOG = [
     fit("pulao", "Soya Pulao", 125, 24, 465, "Soya, rice, peas", undefined, true, ["Dinner"]),
     fit("protein-thali", "High-Protein Indian Thali", 149, 30, 580, "Dal, chana, paneer, roti, curd", undefined, true, ["Lunch"]),
     { ...fit("oats", "Curd & Oats", 79, 13, 315, "Oats, curd, fruit", undefined, true, ["Breakfast"]), group: "Breakfast" },
-    { ...fit("besan-chilla", "Besan Chilla & Curd", 89, 20, 345, "Besan chilla, curd, coriander", "paratha", true, ["Breakfast"]), group: "Breakfast" },
-    { ...fit("egg-wrap", "Egg & Paneer Breakfast Wrap", 99, 24, 390, "Egg, paneer, whole wheat wrap", "roll", false, ["Breakfast"]), group: "Breakfast" },
-    { ...fit("sprouts-chaat", "Sprouts Paneer Chaat", 85, 18, 310, "Moong sprouts, paneer, tomato, lemon", "chana", true, ["Breakfast"]), group: "Breakfast" },
-    fit("chicken-pepper", "Chicken Pepper Bowl", 149, 34, 440, "Chicken, vegetables, pepper", "chicken", false, ["Dinner"]),
-    fit("paneer-khichdi", "Paneer Moong Khichdi", 119, 22, 410, "Moong dal, rice, paneer, vegetables", "thali", true, ["Dinner"]),
+    { ...fit("besan-chilla", "Besan Chilla & Curd", 89, 20, 345, "Besan chilla, curd, coriander", "besan-chilla", true, ["Breakfast"]), group: "Breakfast" },
+    { ...fit("egg-wrap", "Egg & Paneer Breakfast Wrap", 99, 24, 390, "Egg, paneer, whole wheat wrap", "egg-wrap", false, ["Breakfast"]), group: "Breakfast" },
+    { ...fit("sprouts-chaat", "Sprouts Paneer Chaat", 85, 18, 310, "Moong sprouts, paneer, tomato, lemon", "sprouts-paneer", true, ["Breakfast"]), group: "Breakfast" },
+    { ...fit("moong-dosa", "Paneer Moong Dosa", 109, 22, 360, "Moong dal, paneer, coriander", "moong-dosa", true, ["Breakfast"]), group: "Breakfast" },
+    { ...fit("banana-oats", "Banana Peanut Oats", 89, 16, 375, "Oats, banana, peanuts, curd", "banana-oats", true, ["Breakfast"]), group: "Breakfast" },
+    fit("chicken-pepper", "Chicken Pepper Bowl", 149, 34, 440, "Chicken, vegetables, pepper", "chicken-pepper", false, ["Dinner"]),
+    fit("paneer-khichdi", "Paneer Moong Khichdi", 119, 22, 410, "Moong dal, rice, paneer, vegetables", "paneer-khichdi", true, ["Dinner"]),
+    fit("rajma-quinoa", "Rajma Quinoa Bowl", 129, 20, 455, "Rajma, quinoa, carrot, cucumber", "rajma-quinoa", true, ["Lunch"]),
+    fit("fit-dal-rice", "Double Dal Rice Bowl", 105, 20, 450, "Dal, steamed rice, spices", "dal-rice", true, ["Lunch"]),
+    fit("fit-chole", "Chole Masala", 109, 19, 390, "Chickpeas, tomato, onion, masala", "chole", true, ["Lunch"]),
+    fit("tikka-roti", "Chicken Tikka & Rotis", 159, 35, 475, "Chicken tikka, whole wheat rotis, green chutney", "tikka-roti", false, ["Dinner"]),
+    fit("fit-soya-masala", "Soya Masala", 109, 26, 385, "Soya chunks, tomato, ginger, spices", "soya-masala", true, ["Dinner"]),
   ] }),
   createOutlet({ id: "campus-brew-cafe", name: "Campus Brew Cafe", type: "Cafe", lat: 30.2694, lng: 77.9994, area: "Clement Town", cuisine: "Cafe · Sandwiches · Beverages", rating: 4.5, minutes: 22, image: "brew", hours: "7:30 am – 9 pm", plans: [], menu: [
     dish("sandwich", "Veg Sandwich", "Lunch & dinner", 59, "veg-sandwich", ["Lunch", "Dinner"]),
@@ -99,7 +110,7 @@ export const CATALOG = [
     dish("pasta", "Pasta", "Lunch & dinner", 99, undefined, ["Lunch", "Dinner"]), dish("maggi", "Masala Maggi", "All-day bites", 55, "maggi"),
     dish("coffee", "Cold Coffee", "Drinks", 79, "coffee"), dish("chai", "Chai", "Drinks", 20),
     dish("brew-poha", "Masala Poha", "Breakfast", 39, "poha", ["Breakfast"]), dish("brew-paratha", "Aloo Paratha & Curd", "Breakfast", 59, "paratha", ["Breakfast"]),
-    dish("brew-eggs", "Masala Omelette Toast", "Breakfast", 69, "egg-curry", ["Breakfast"]), dish("brew-oats", "Fruit Curd Oats", "Breakfast", 55, "oats", ["Breakfast"]),
+    { ...dish("brew-eggs", "Masala Omelette Toast", "Breakfast", 69, "omelette-toast"), veg: false }, dish("brew-oats", "Fruit Curd Oats", "Breakfast", 55, "oats", ["Breakfast"]),
     dish("brew-rice", "Rajma Rice Bowl", "Lunch & dinner", 89, "rajma", ["Lunch", "Dinner"]),
   ] }),
   createOutlet({ id: "the-hungry-corner", name: "The Hungry Corner", type: "Cafe", lat: 30.2736, lng: 77.998, area: "Turner Road side", cuisine: "Street food · Rolls · Indo-Chinese", rating: 4.4, minutes: 28, image: "momos", hours: "7:30 am – 10 pm", plans: [], menu: [
@@ -108,7 +119,7 @@ export const CATALOG = [
     dish("chilli-potato", "Chilli Potato", "Sides", 75, undefined, ["Lunch", "Dinner"]), dish("pizza", "Personal Pizza", "Lunch & dinner", 109, "pizza", ["Lunch", "Dinner"]),
     dish("momos", "Steamed Momos", "Lunch & dinner", 65, "momos", ["Lunch", "Dinner"]), dish("sandwich", "Veg Sandwich", "Lunch & dinner", 55, "veg-sandwich", ["Lunch", "Dinner"]),
     dish("corner-poha", "Lemon Poha", "Breakfast", 35, "poha", ["Breakfast"]), dish("corner-paratha", "Aloo Paratha", "Breakfast", 49, "paratha", ["Breakfast"]),
-    dish("corner-eggs", "Egg Bhurji Toast", "Breakfast", 65, "egg-curry", ["Breakfast"]), dish("corner-chai", "Adrak Chai & Bun", "Breakfast", 30, "chai", ["Breakfast"]),
+    { ...dish("corner-eggs", "Egg Bhurji Toast", "Breakfast", 65, "bhurji-toast"), veg: false }, dish("corner-chai", "Adrak Chai & Bun", "Breakfast", 30, "chai-bun"),
     dish("corner-thali", "Rajma Chawal", "Lunch & dinner", 79, "rajma", ["Lunch", "Dinner"]),
   ] }),
   createOutlet({ id: "campus-culinary-cafe", name: "Campus Culinary Cafe", type: "Cafe", lat: 30.2684, lng: 77.9967, area: "Proposed on-campus cafe", cuisine: "Cafe · Budget plates · Chai", rating: 4.5, minutes: 20, image: "maggi", hours: "8 am – 7 pm", plans: [], menu: [
@@ -116,8 +127,8 @@ export const CATALOG = [
     dish("poha", "Poha", "Breakfast", 35, "poha", ["Breakfast"]), dish("paratha", "Aloo Paratha", "Breakfast", 45, "paratha", ["Breakfast"]),
     dish("coffee", "Cold Coffee", "Drinks", 59, "coffee"), dish("thali", "Veg Thali", "Lunch", 89, "thali", ["Lunch"]),
     dish("paneer-roll", "Paneer Roll", "Lunch & dinner", 69, "roll", ["Lunch", "Dinner"]), dish("chai", "Chai", "Drinks", 15),
-    dish("campus-eggs", "Egg Bhurji Toast", "Breakfast", 55, "egg-curry", ["Breakfast"]), dish("campus-sprouts", "Sprouts Chaat", "Breakfast", 45, "chana", ["Breakfast"]),
-    dish("campus-rajma", "Rajma Chawal", "Lunch", 69, "rajma", ["Lunch"]), dish("campus-dal", "Dal Rice Bowl", "Dinner", 65, "dal", ["Dinner"]),
+    { ...dish("campus-eggs", "Egg Bhurji Toast", "Breakfast", 55, "bhurji-toast"), veg: false }, dish("campus-sprouts", "Sprouts Paneer Chaat", "Breakfast", 49, "sprouts-paneer"),
+    dish("campus-rajma", "Rajma Chawal", "Lunch", 69, "rajma", ["Lunch"]), dish("campus-dal", "Dal Rice Bowl", "Dinner", 65, "dal-rice", ["Dinner"]),
   ] }),
 ];
 
@@ -126,7 +137,9 @@ export const ASSETS: Record<string, string> = Object.fromEntries([
   "rajma", "dal", "gobi", "maggi", "paratha", "roll", "pizza", "chicken", "brew",
   "chole", "kadhi", "aloo-matar", "mix-veg", "seasonal", "paneer", "kadhi-pakora", "soya-masala", "roti", "rice",
   "soya-bowl", "bhurji", "egg-curry", "chana", "chana-dal", "pulao", "protein-thali", "oats", "fries", "pasta", "chai",
-  "veg-roll", "fried-rice", "chilli-potato", "veg-sandwich", "arhar",
+  "veg-roll", "fried-rice", "chilli-potato", "veg-sandwich", "arhar", "besan-chilla", "egg-wrap", "sprouts-paneer",
+  "chicken-pepper", "paneer-khichdi", "omelette-toast", "bhurji-toast", "chai-bun", "dal-rice",
+  "upma", "idli", "ajwain-chilla", "vada", "daliya", "moong-dosa", "banana-oats", "rajma-quinoa", "tikka-roti",
 ].map(key => [key, "/food/" + (key === "chana-dal" ? "dal" : key) + ".webp"]));
 
 export const CATEGORIES = [

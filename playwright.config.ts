@@ -20,6 +20,6 @@ export default defineConfig({
     command: "npm run dev -- --hostname 127.0.0.1 --port 3174",
     url: "http://127.0.0.1:3174",
     timeout: 120_000,
-    env: { CAMPUS_DEMO_DIR: join(process.cwd(), ".campus-demo", "playwright"), CAMPUS_DEMO_ENABLED: "true", CAMPUS_TEST_BUILD: "true" },
+    env: { CAMPUS_DEMO_DIR: join(process.cwd(), ".campus-demo", "playwright"), CAMPUS_DEMO_ENABLED: "true", CAMPUS_PAYMENT_MODE: "simulate", CAMPUS_TEST_BUILD: "true" },
   },
 });

@@ -1,20 +1,22 @@
-import { randomBytes, randomUUID, createHmac, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { CATALOG, canDeliver, DEPARTMENTS, distance, EXPENSE_CATEGORIES, ORDER_STEPS, today, type Address, type Mode, type Slot } from "./catalog";
-import { billFor, type Actor, type Application, type Bill, type Daily, type Expense, type Intern, type Line, type Membership, type Order, type Poll, type Purchase, type Redemption, type Snapshot } from "./model";
+import { ASSETS, CATALOG, canDeliver, DEPARTMENTS, distance, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Address, type Mode, type Slot } from "./catalog";
+import { billFor, type Actor, type Application, type Bill, type Campaign, type Daily, type Expense, type Intern, type Line, type Membership, type Order, type Poll, type Purchase, type Redemption, type RewardUse, type Snapshot } from "./model";
+import { authConfigured, demoMode, type SupabaseUser } from "./supabase-auth";
+import type { MailEvent } from "./campus-mail";
 
 const rid = randomUUID;
 const stamp = () => new Date().toISOString();
 const validUntil = () => Date.now() + 86_400_000 * 7;
 const slots: Slot[] = ["Breakfast", "Lunch", "Dinner"];
 const modes: Mode[] = ["Delivery", "Pickup", "Dine-in"];
-const fileRoot = process.env.CAMPUS_DEMO_DIR || (process.env.VERCEL ? join(tmpdir(), "campus-demo") : join(process.cwd(), ".campus-demo"));
+const fileRoot = process.env.CAMPUS_DATA_DIR || process.env.CAMPUS_DEMO_DIR || (process.env.VERCEL ? join(tmpdir(), "campus-demo") : join(process.cwd(), ".campus-demo"));
 const file = join(fileRoot, "campus-v1.sqlite");
 const admin = "admin";
-type Draft = { id: string; user: string; dedupe: string; purchase: Purchase; bill: Bill; lines: Line[]; at: number; payment: Snapshot["payments"]; gateway?: string; completed?: string; paidRef?: string };
+type Draft = { id: string; user: string; dedupe: string; purchase: Purchase; bill: Bill; lines: Line[]; at: number; payment: Order["payment"]; gateway?: string; completed?: string; paidRef?: string; rewardCost?: number };
 type Db = {
   sessions: Record<string, { workspace: string; actor: string | null; until: number }>;
   workspaces: Record<string, Workspace>;
@@ -23,6 +25,8 @@ type Workspace = {
   outlets: typeof CATALOG; users: Actor[]; orders: Order[]; memberships: Membership[]; polls: Poll[];
   votes: { poll: string; actor: string; option: number }[]; menus: Daily[]; applications: Application[];
   interns: Intern[]; expenses: Expense[]; redemptions: Redemption[]; drafts: Draft[]; partnership: string; seedVersion?: number;
+  campaigns?: Campaign[]; rewardUses?: RewardUse[];
+  events?: MailEvent[];
 };
 export class Problem extends Error {
   constructor(message: string, public status = 400) { super(message); }
@@ -39,6 +43,49 @@ function number(value: unknown, min: number, max: number) {
   return result;
 }
 const planActive = (m: Membership) => m.expiry > today() && m.status === "Active";
+const quoteLifetime = 900_000;
+const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+const eligibleReward = (campaign: Campaign, actor: Actor, date = today()) =>
+  actor.role === "student" && actor.verified && campaign.enabled && date >= campaign.starts && date <= campaign.ends &&
+  (campaign.audience === "Campus" || actor.birthday?.slice(5) === date.slice(5));
+
+function notify(work: Workspace, user: string, id: string, title: string, message: string) {
+  const events = work.events ??= [];
+  if (events.some(event => event.id === id)) return;
+  events.push({ id, user, title, message, at: stamp(), status: "pending" });
+}
+
+function notifyRewards(work: Workspace, actor: Actor) {
+  for (const campaign of (work.campaigns ?? [])) {
+    if (eligibleReward(campaign, actor) && !work.rewardUses?.some(use => use.campaign === campaign.id && use.user === actor.id)) {
+      notify(work, actor.id, `reward:${campaign.id}:${actor.id}`, campaign.audience === "Birthday" ? "Your Campus Food birthday reward" : "A new Campus Food reward",
+        `${campaign.name} is available in your Campus Food account. Check your rewards for offer and expiry details.`);
+    }
+  }
+}
+
+export function takeCampusMail(db: Db) {
+  const work = registeredWorkspace(db);
+  rollSchedule(work);
+  for (const m of work.memberships) {
+    if (m.expiry > today() && m.expiry <= today(3) && m.status !== "Cancelled") {
+      notify(work, m.user, "expiry:" + m.id, "Your meal plan expires soon",
+        `${m.name} expires on ${m.expiry}. Check your remaining meals and available plans in Campus Food.`);
+    }
+  }
+  for (const actor of work.users) notifyRewards(work, actor);
+  return (work.events ?? []).filter(event => event.status === "pending").slice(0, 10).flatMap(event => {
+    const email = work.users.find(actor => actor.id === event.user)?.email;
+    if (!email) return [];
+    event.status = "dispatching";
+    return [{ event, email }];
+  });
+}
+
+export function recordCampusMail(db: Db, id: string, sent: boolean) {
+  const event = registeredWorkspace(db).events?.find(row => row.id === id);
+  if (event?.status === "dispatching") event.status = sent ? "sent" : "failed";
+}
 const pollOpen = (p: Poll) => !p.closed && p.confirmed === undefined && Date.parse(p.close) > Date.now();
 const seededIntern = (user: string): Intern => ({ user, supervisor: "Chef Meera · demo", stipend: 5000, paid: 0, shift: "Mon–Fri · 2–5 pm", attendance: "Scheduled", hours: 0, feedback: "Complete the kitchen orientation with your supervisor.", reports: [], claims: [], tasks: [
   { id: rid(), title: "Complete food safety orientation", done: false },
@@ -47,14 +94,14 @@ const seededIntern = (user: string): Intern => ({ user, supervisor: "Chef Meera 
 
 const weeklyMains: Record<string, Record<Slot, string[]>> = {
   "ghar-ka-swaad": {
-    Breakfast: ["poha", "paratha", "poha", "paratha", "poha", "paratha", "poha"],
+    Breakfast: ["poha", "paratha", "upma", "idli", "ajwain-chilla", "vada", "daliya"],
     Lunch: ["rajma", "chole", "dal-tadka", "paneer", "kadhi", "aloo-gobi", "mix-veg"],
     Dinner: ["aloo-gobi", "kadhi-pakora", "soya-masala", "rajma", "mix-veg", "paneer", "aloo-matar"],
   },
   "fitclub-kitchen": {
-    Breakfast: ["oats", "besan-chilla", "egg-wrap", "sprouts-chaat", "oats", "besan-chilla", "egg-wrap"],
-    Lunch: ["soya-bowl", "chana", "chicken", "protein-thali", "soya-bowl", "chicken", "chana"],
-    Dinner: ["paneer-bowl", "egg-curry", "pulao", "chicken-pepper", "paneer-khichdi", "egg-curry", "paneer-bowl"],
+    Breakfast: ["oats", "besan-chilla", "egg-wrap", "sprouts-chaat", "moong-dosa", "banana-oats", "bhurji"],
+    Lunch: ["soya-bowl", "chana", "chicken", "protein-thali", "rajma-quinoa", "fit-dal-rice", "fit-chole"],
+    Dinner: ["paneer-bowl", "egg-curry", "pulao", "chicken-pepper", "paneer-khichdi", "tikka-roti", "fit-soya-masala"],
   },
   "campus-brew-cafe": {
     Breakfast: ["brew-poha", "brew-paratha", "brew-eggs", "brew-oats", "brew-poha", "brew-eggs", "brew-paratha"],
@@ -69,19 +116,22 @@ const weeklyMains: Record<string, Record<Slot, string[]>> = {
   "campus-culinary-cafe": {
     Breakfast: ["poha", "paratha", "campus-eggs", "campus-sprouts", "poha", "campus-eggs", "paratha"],
     Lunch: ["thali", "campus-rajma", "paneer-roll", "maggi", "thali", "campus-rajma", "sandwich"],
-    Dinner: ["campus-dal", "paneer-roll", "campus-rajma", "sandwich", "campus-dal", "thali", "maggi"],
+    Dinner: ["campus-dal", "paneer-roll", "sandwich", "maggi", "campus-dal", "paneer-roll", "sandwich"],
   },
 };
+const rotationDay = (date: string) => Math.floor(Date.parse(date) / 86_400_000);
 const seedMenus = (outlets: Workspace["outlets"]): Daily[] => outlets.flatMap(outlet => {
   const rotation = weeklyMains[outlet.id];
   if (!rotation) return [];
   return Array.from({ length: 7 }, (_, day) => (Object.keys(rotation) as Slot[]).map(slot => ({
-    outlet: outlet.id, date: today(day), slot, dish: rotation[slot][day], source: "seed" as const,
+    outlet: outlet.id, date: today(day), slot, dish: rotation[slot][rotationDay(today(day)) % rotation[slot].length], source: "seed" as const,
   }))).flat();
 });
 const initialPolls = (outlets: Workspace["outlets"]): Poll[] => outlets.flatMap(outlet =>
   (Object.keys(weeklyMains[outlet.id] ?? {}) as Slot[]).map(slot => {
-    const options = [...new Set(weeklyMains[outlet.id][slot])].slice(0, 4);
+    const pool = [...new Set(weeklyMains[outlet.id][slot])];
+    const start = rotationDay(today(1)) % pool.length;
+    const options = Array.from({ length: Math.min(3, pool.length) }, (_, index) => pool[(start + index) % pool.length]);
     return { id: rid(), outlet: outlet.id, date: today(1), slot, close: today() + "T23:59:59+05:30", options, counts: options.map(() => 0) };
   }));
 
@@ -96,25 +146,28 @@ function newWorkspace(): Workspace {
   ];
   return {
     outlets, users, orders: [], memberships: [], votes: [], redemptions: [], expenses: [], drafts: [], applications: [],
-    interns: [seededIntern("intern")], partnership: "Proposed university collaboration", seedVersion: 2,
+    interns: [seededIntern("intern")], partnership: "Proposed university collaboration", seedVersion: 4,
     menus: seedMenus(outlets), polls: initialPolls(outlets),
   };
 }
 
-function upgradeWorkspace(work: Workspace) {
-  if ((work.seedVersion ?? 0) >= 2) return;
-  const legacySchedules: Record<string, string[][]> = {
-    "ghar-ka-swaad": [["poha", "rajma", "aloo-gobi"], ["paratha", "chole", "paneer"], ["poha", "kadhi", "mix-veg"]],
-    "fitclub-kitchen": [["oats", "paneer-bowl", "soya-bowl"], ["oats", "chana", "egg-curry"], ["oats", "pulao", "chicken"]],
-  };
-  const legacySeeds = new Set<string>();
-  const confirmedMenus = new Set(work.polls.filter(poll => poll.confirmed !== undefined).map(poll => `${poll.outlet}|${poll.date}|${poll.slot}`));
-  for (const [outlet, days] of Object.entries(legacySchedules)) {
-    for (let day = 0; day < 7; day++) {
-      ["Breakfast", "Lunch", "Dinner"].forEach((slot, index) => legacySeeds.add(`${outlet}|${today(day)}|${slot}|${days[day % days.length][index]}`));
-    }
+function rollSchedule(work: Workspace) {
+  work.menus = work.menus.filter(menu => menu.source !== "seed" || menu.date >= today());
+  for (const menu of seedMenus(work.outlets)) {
+    if (!work.menus.some(row => row.outlet === menu.outlet && row.date === menu.date && row.slot === menu.slot)) work.menus.push(menu);
   }
-  work.menus = work.menus.filter(menu => !legacySeeds.has(`${menu.outlet}|${menu.date}|${menu.slot}|${menu.dish}`) || confirmedMenus.has(`${menu.outlet}|${menu.date}|${menu.slot}`));
+  for (const poll of initialPolls(work.outlets)) {
+    if (!work.polls.some(row => row.outlet === poll.outlet && row.date === poll.date && row.slot === poll.slot)) work.polls.push(poll);
+  }
+}
+
+function upgradeWorkspace(work: Workspace) {
+  if ((work.seedVersion ?? 0) >= 4) return;
+  // Refresh generated schedules, while preserving owner edits and poll results.
+  // Older generated rows did not consistently record their source, so replace
+  // unmarked future rows as part of this one-time data migration too.
+  work.menus = work.menus.filter(menu => menu.date < today() || menu.source === "owner" || menu.source === "poll");
+  work.polls = work.polls.filter(poll => poll.date <= today() || poll.confirmed !== undefined || poll.closed || poll.counts.some(Boolean));
   for (const menu of seedMenus(work.outlets)) {
     if (!work.menus.some(row => row.outlet === menu.outlet && row.date === menu.date && row.slot === menu.slot)) work.menus.push(menu);
   }
@@ -126,10 +179,13 @@ function upgradeWorkspace(work: Workspace) {
     if (!current) continue;
     const previous = outlet.menu;
     const stored = new Map(previous.map(item => [item.id, item]));
-    outlet.menu = current.menu.map(item => ({ ...item, ...(stored.get(item.id) ?? {}), slots: item.slots }));
+    outlet.menu = current.menu.map(item => {
+      const existing = stored.get(item.id);
+      return existing ? { ...item, price: existing.price, stock: existing.stock } : item;
+    });
     outlet.menu.push(...previous.filter(item => !current.menu.some(canonical => canonical.id === item.id)));
   }
-  work.seedVersion = 2;
+  work.seedVersion = 4;
 }
 
 const globalQueue = globalThis as typeof globalThis & { campusQueue?: Promise<unknown>; campusDatabase?: DatabaseSync };
@@ -165,8 +221,9 @@ export function transact<T>(action: (db: Db) => T | Promise<T>): Promise<T> {
 }
 
 export function getSession(db: Db, token: string | undefined) {
-  const session = token ? db.sessions[token] : undefined;
+  const session = token ? db.sessions[sessionKey(token)] : undefined;
   if (!session || session.until < Date.now()) return null;
+  if (!demoMode() && session.workspace !== "registered") return null;
   const work = db.workspaces[session.workspace];
   if (!work) return null;
   const actor = work.users.find(user => user.id === session.actor) ?? null;
@@ -176,6 +233,7 @@ export function getSession(db: Db, token: string | undefined) {
 export function initSession(db: Db, token?: string) {
   const existing = getSession(db, token);
   if (existing && token) return { ...existing, token };
+  if (!demoMode()) return { work: registeredWorkspace(db), actor: null, token: undefined };
   const session = { workspace: rid(), actor: "student", until: validUntil() };
   const next = randomBytes(32).toString("base64url");
   db.sessions[next] = session;
@@ -183,19 +241,68 @@ export function initSession(db: Db, token?: string) {
   return { ...getSession(db, next)!, token: next };
 }
 
+function sessionKey(token: string) {
+  return demoMode() ? token : createHash("sha256").update(token).digest("hex");
+}
+
+function registeredWorkspace(db: Db) {
+  if (!db.workspaces.registered) {
+    db.workspaces.registered = { ...newWorkspace(), users: [], interns: [] };
+  }
+  return db.workspaces.registered;
+}
+
+export function revokeSession(db: Db, token?: string, userId?: string) {
+  if (token) delete db.sessions[sessionKey(token)];
+  if (userId) {
+    for (const [key, session] of Object.entries(db.sessions)) {
+      if (session.workspace === "registered" && session.actor === userId) delete db.sessions[key];
+    }
+  }
+}
+
+export function startAccountSession(db: Db, user: SupabaseUser, expiresIn: number, oldToken?: string) {
+  const work = registeredWorkspace(db);
+  const adminIds = (process.env.CAMPUS_ADMIN_USER_IDS || "").split(",").map(id => id.trim()).filter(Boolean);
+  let actor = work.users.find(row => row.id === user.id);
+  if (!actor) {
+    const name = string(user.user_metadata?.name, 100) || user.email?.split("@")[0] || "Campus member";
+    actor = { id: user.id, name, role: "student" };
+    work.users.push(actor);
+    notify(work, actor.id, "welcome:" + actor.id, "Welcome to Campus Food", `Hi ${name}, your email is verified. You can now browse outlets around Graphic Era and manage your account.`);
+  }
+  actor.email = user.email;
+  if (adminIds.includes(user.id)) actor.role = "admin";
+  else if (actor.role === "admin") actor.role = "student";
+  revokeSession(db, oldToken);
+  const token = randomBytes(32).toString("base64url");
+  const maxAge = Number.isFinite(expiresIn) ? Math.max(1, Math.min(expiresIn, 3600)) : 3600;
+  db.sessions[sessionKey(token)] = { workspace: "registered", actor: user.id, until: Date.now() + maxAge * 1000 };
+  return { work, actor, token, maxAge };
+}
+
 function paymentMode(): Snapshot["payments"] {
   const serverKey = process.env.RAZORPAY_KEY_ID || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
   const browserKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
-  return serverKey?.startsWith("rzp_test_") && serverKey === browserKey && process.env.RAZORPAY_KEY_SECRET ? "Razorpay test" : "Simulated";
+  if (demoMode() && process.env.CAMPUS_PAYMENT_MODE !== "razorpay_test") return "Simulated";
+  return serverKey?.startsWith("rzp_test_") && serverKey === browserKey && process.env.RAZORPAY_KEY_SECRET ? "Razorpay test" : "Unavailable";
 }
 
 export function snapshot(work: Workspace, actor: Actor | null): Snapshot {
   upgradeWorkspace(work);
+  rollSchedule(work);
   const uid = actor?.id;
   const ownOutlet = actor?.role === "owner" ? actor.outletId : undefined;
   const isAdmin = actor?.role === "admin";
   const own = <T extends { user: string; outlet: string }>(row: T) => row.user === uid || row.outlet === ownOutlet;
   const intern = work.interns.find(i => i.user === uid);
+  if (actor) notifyRewards(work, actor);
+  const rewards = actor ? (work.campaigns ?? []).flatMap(campaign => {
+    const redeemed = work.rewardUses?.find(use => use.user === uid && use.campaign === campaign.id);
+    if (!redeemed && !eligibleReward(campaign, actor)) return [];
+    const dishName = work.outlets.find(o => o.id === campaign.outlet)?.menu.find(d => d.id === campaign.dish)?.name;
+    return [{ ...campaign, redeemed, dishName }];
+  }) : [];
   return {
     actor: actor && intern && actor.role === "student" ? { ...actor, role: "intern" } : actor,
     outlets: work.outlets.filter(o => o.active || isAdmin || o.id === ownOutlet),
@@ -206,10 +313,17 @@ export function snapshot(work: Workspace, actor: Actor | null): Snapshot {
       ...p, myVote: work.votes.find(v => v.poll === p.id && v.actor === uid)?.option,
     })),
     applications: work.applications.filter(a => isAdmin || a.user === uid),
-    interns: work.interns.filter(i => isAdmin || i.user === uid),
+    interns: work.interns.filter(i => isAdmin || ownOutlet === "campus-culinary-cafe" || i.user === uid)
+      .map(i => ({ ...i, name: work.users.find(u => u.id === i.user)?.name })),
     expenses: work.expenses.filter(e => e.outlet === ownOutlet),
-    menus: work.menus, students: isAdmin ? work.users.filter(u => u.role === "student") : [],
-    partnership: work.partnership, payments: paymentMode(),
+    menus: work.menus, students: isAdmin ? work.users.filter(u => u.role === "student").map(u => ({ ...u, birthday: undefined })) : [],
+    partnership: work.partnership, payments: paymentMode(), demo: demoMode(), authReady: authConfigured(),
+    partnerRequests: isAdmin ? work.users.filter(u => u.partnerRequest).map(({ id, name, email, partnerRequest }) => ({ id, name, email, partnerRequest })) : [],
+    rewards, campaigns: isAdmin ? (work.campaigns ?? []).map(c => {
+      const uses = (work.rewardUses ?? []).filter(use => use.campaign === c.id);
+      return { ...c, spent: uses.reduce((sum, use) => sum + use.amount, 0), redemptions: uses.length };
+    }) : [],
+    notifications: (work.events ?? []).filter(event => event.user === uid).slice(-20).reverse().map(({ id, title, message, at }) => ({ id, title, message, at })),
   };
 }
 
@@ -220,7 +334,7 @@ function validateAddress(input: Address | undefined): Address {
   return { lat: input.lat, lng: input.lng, label: string(input.label), source: input.source };
 }
 
-function quote(work: Workspace, actor: Actor, input: Purchase) {
+function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string) {
   requireThat(input && typeof input === "object", "Checkout details are missing.");
   const outlet = work.outlets.find(o => o.id === input.outlet && o.active);
   requireThat(outlet, "This outlet is unavailable.");
@@ -248,14 +362,46 @@ function quote(work: Workspace, actor: Actor, input: Purchase) {
     });
     purchase.items = lines.map(({ id, qty }) => ({ id, qty }));
   }
-  return { purchase, lines, bill: billFor(lines.reduce((sum, row) => sum + row.qty * row.price, 0), input.mode, purchase.coupon, !!plan), outlet, plan };
+  const subtotal = lines.reduce((sum, row) => sum + row.qty * row.price, 0);
+  let discount: number | undefined;
+  let rewardCost: number | undefined;
+  if (input.reward) {
+    const campaign = work.campaigns?.find(c => c.id === input.reward);
+    requireThat(campaign && !plan && !purchase.coupon && eligibleReward(campaign, actor) && (!campaign.outlet || campaign.outlet === outlet.id) && subtotal >= campaign.minimum, "This reward is unavailable for the selected order.");
+    requireThat(!work.rewardUses?.some(use => use.campaign === campaign.id && use.user === actor.id), "This reward was already redeemed.", 409);
+    const held = work.drafts.filter(d => d.id !== draftId && !d.completed && d.purchase.reward === campaign.id && Date.now() - d.at < quoteLifetime);
+    requireThat(!held.some(d => d.user === actor.id), "This reward is already held by an open checkout. Finish that checkout or wait for it to expire.", 409);
+    let addOn: Line | undefined;
+    if (campaign.offer === "Add-on") {
+      const item = outlet.menu.find(d => d.id === campaign.dish);
+      const ordered = lines.find(row => row.id === item?.id)?.qty ?? 0;
+      requireThat(item && item.stock > ordered, "The complimentary item is unavailable.");
+      addOn = { id: item.id, name: item.name + " (complimentary)", qty: 1, price: 0 };
+      rewardCost = campaign.amount;
+      discount = 0;
+    } else {
+      discount = Math.min(campaign.amount, subtotal - 1);
+      requireThat(discount > 0, "The order total is too low for this reward.");
+      rewardCost = discount;
+    }
+    const spent = (work.rewardUses ?? []).filter(use => use.campaign === campaign.id).reduce((sum, use) => sum + use.amount, 0);
+    requireThat(spent + held.reduce((sum, row) => sum + (row.rewardCost ?? 0), 0) + rewardCost <= campaign.budget, "The campaign budget has been reached.", 409);
+    if (addOn) lines.push(addOn);
+    purchase.reward = campaign.id;
+  }
+  return { purchase, lines, bill: billFor(subtotal, input.mode, purchase.coupon, !!plan, discount), outlet, plan, rewardCost };
 }
 
 async function razorpay(path: string, payload?: object) {
   const encoded = Buffer.from((process.env.RAZORPAY_KEY_ID || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID) + ":" + process.env.RAZORPAY_KEY_SECRET).toString("base64");
-  const res = await fetch("https://api.razorpay.com/v1/" + path, { method: payload ? "POST" : "GET",
-    body: payload && JSON.stringify(payload), headers: { Authorization: "Basic " + encoded, "Content-Type": "application/json" },
-    signal: AbortSignal.timeout(8000) });
+  let res: Response;
+  try {
+    res = await fetch("https://api.razorpay.com/v1/" + path, { method: payload ? "POST" : "GET",
+      body: payload && JSON.stringify(payload), headers: { Authorization: "Basic " + encoded, "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(8000), cache: "no-store" });
+  } catch {
+    throw new Problem("Razorpay Test Mode could not be reached. Try again.", 502);
+  }
   requireThat(res.ok, "Razorpay test service is unavailable. Try again.", 502);
   return res.json();
 }
@@ -271,12 +417,13 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
   const type = string(body.action);
   if (type === "signOut") { session.actor = null; return {}; }
   if (type === "scenario") {
+    requireThat(demoMode(), "Demo access is disabled.", 403);
     const id = string(body.id);
     requireThat(work.users.some(u => u.id === id), "Unknown demo scenario.");
     session.actor = id;
     return {};
   }
-  requireThat(actor, "Choose a demo account first.", 401);
+  requireThat(actor, "Sign in to continue.", 401);
   const uid = actor.id;
   const customer = actor.role === "student";
   const owned = (id: unknown) => {
@@ -284,7 +431,48 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
     return work.outlets.find(o => o.id === id)!;
   };
   const staff = () => requireThat(actor.role === "admin", "Admin approval is required.", 403);
-  if (type === "enroll") {
+  if (type === "birthday") {
+    requireThat(customer, "A student account is required.", 403);
+    const date = string(body.birthday, 12);
+    if (body.consent !== true) {
+      delete actor.birthday;
+    } else {
+      requireThat(validDate(date) && date <= today() && date >= "1900-01-01", "Enter a valid birthday.");
+      actor.birthday = date;
+    }
+  } else if (type === "campaign") {
+    staff();
+    const name = string(body.name, 80), starts = string(body.starts, 12), ends = string(body.ends, 12);
+    requireThat(name && validDate(starts) && validDate(ends) && starts <= ends && ends >= today(), "Enter a campaign name and valid dates.");
+    requireThat(body.audience === "Birthday" || body.audience === "Campus", "Choose a campaign audience.");
+    requireThat(body.offer === "Discount" || body.offer === "Add-on", "Choose an offer type.");
+    const outlet = body.outlet ? work.outlets.find(o => o.id === body.outlet && o.active) : undefined;
+    requireThat(!body.outlet || outlet, "Choose a listed outlet.");
+    const dish = body.offer === "Add-on" ? outlet?.menu.find(d => d.id === body.dish) : undefined;
+    requireThat(body.offer !== "Add-on" || dish, "Choose an outlet and a complimentary dish.");
+    const amount = dish ? dish.price : number(body.amount, 1, 10000);
+    const budget = number(body.budget, amount, 1_000_000);
+    (work.campaigns ??= []).push({ id: rid(), name, starts, ends, audience: body.audience, offer: body.offer,
+      outlet: outlet?.id, dish: dish?.id, amount, budget, minimum: number(body.minimum, 0, 10000), enabled: true });
+  } else if (type === "campaignStatus") {
+    staff();
+    const campaign = work.campaigns?.find(c => c.id === body.id);
+    requireThat(campaign && typeof body.enabled === "boolean", "Select a campaign and status.");
+    campaign.enabled = body.enabled;
+  } else if (type === "partnerApply") {
+    requireThat(customer && !actor.partnerRequest, "There is already a partner request for this account.", 409);
+    const note = string(body.note, 240);
+    requireThat(note.length >= 5, "Enter the outlet name and campus operating details.");
+    actor.partnerRequest = note;
+  } else if (type === "partnerApprove") {
+    staff();
+    const applicant = work.users.find(user => user.id === body.id && user.partnerRequest && user.role === "student");
+    const outlet = work.outlets.find(row => row.id === body.outlet);
+    requireThat(applicant && outlet && !work.interns.some(i => i.user === applicant.id), "Choose an eligible applicant and an existing outlet.");
+    requireThat(!work.users.some(user => user.role === "owner" && user.outletId === outlet.id), "This outlet already has an owner.", 409);
+    Object.assign(applicant, { role: "owner", outletId: outlet.id, partnerRequest: undefined });
+    notify(work, applicant.id, "partner:" + applicant.id, "Campus Food partner access approved", `You can manage ${outlet.name} in the partner portal.`);
+  } else if (type === "enroll") {
     requireThat(customer && !actor.verified, "This student is already verified.", 403);
     const name = string(body.name), course = string(body.course), enrollment = string(body.enrollment);
     requireThat(name && course && enrollment, "Complete all enrollment fields.");
@@ -295,14 +483,20 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
     requireThat(student?.enrollment === "Pending", "This enrollment is not pending.");
     student.verified = body.approved === true;
     student.enrollment = student.verified ? "Verified" : "Rejected";
+    notify(work, student.id, `enrollment:${student.id}:${student.enrollment}`, "Campus enrollment update", `Your campus enrollment status is ${student.enrollment.toLowerCase()}.`);
   } else if (type === "prepare") {
     requireThat(customer, "Use a student account to check out.", 403);
     const dedupe = string(body.key, 80);
     requireThat(dedupe.length >= 12, "Checkout request needs a unique reference.");
     const existing = work.drafts.find(p => p.dedupe === dedupe && p.user === uid);
-    if (existing) return { draft: existing };
-    const { purchase, bill, lines } = quote(work, actor, body.purchase as Purchase);
-    const draft: Draft = { id: rid(), user: uid, dedupe, purchase, bill, lines, at: Date.now(), payment: paymentMode() };
+    if (existing) {
+      requireThat(Date.now() - existing.at < quoteLifetime || existing.completed, "This checkout expired. Review your cart again.", 409);
+      return { draft: existing };
+    }
+    const { purchase, bill, lines, rewardCost } = quote(work, actor, body.purchase as Purchase);
+    const payment = paymentMode();
+    requireThat(payment !== "Unavailable", "Razorpay Test Mode needs server configuration.", 503);
+    const draft: Draft = { id: rid(), user: uid, dedupe, purchase, bill, lines, at: Date.now(), payment, rewardCost };
     if (draft.payment === "Razorpay test") {
       const response = await razorpay("orders", { amount: bill.total * 100, currency: "INR", receipt: draft.id });
       requireThat(typeof response.id === "string", "Razorpay did not return an order.", 502);
@@ -314,16 +508,19 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
     const draft = work.drafts.find(p => p.id === body.id && p.user === uid);
     requireThat(customer && draft, "Checkout session not found.", 404);
     if (draft.completed) return { id: draft.completed };
-    requireThat(Date.now() - draft.at < 900_000, "This checkout expired. Review your cart again.");
-    const { purchase, bill, lines, outlet, plan } = quote(work, actor, draft.purchase);
+    requireThat(draft.payment !== "Simulated" || demoMode(), "Simulated checkout is disabled.", 403);
+    requireThat(Date.now() - draft.at < quoteLifetime, "This checkout expired. Review your cart again.");
+    const { purchase, bill, lines, outlet, plan, rewardCost } = quote(work, actor, draft.purchase, draft.id);
     requireThat(JSON.stringify(bill) === JSON.stringify(draft.bill) && JSON.stringify(lines) === JSON.stringify(draft.lines),
       "Items or prices changed. Review your cart again.", 409);
     let reference = "SIM-" + draft.id.slice(0, 8);
-    if (draft.gateway) {
+    if (draft.payment === "Razorpay test") {
+      requireThat(draft.gateway, "Test checkout is missing its Razorpay order.", 409);
       requireThat(paymentMode() === "Razorpay test", "Test payment verification is unavailable.", 503);
       reference = string(body.paymentId, 80);
       const expected = createHmac("sha256", process.env.RAZORPAY_KEY_SECRET!).update(draft.gateway + "|" + reference).digest();
-      const signature = Buffer.from(string(body.signature, 64), "hex");
+      requireThat(/^pay_[a-zA-Z0-9]+$/.test(reference) && typeof body.signature === "string" && /^[a-f0-9]{64}$/i.test(body.signature), "Invalid payment confirmation.", 403);
+      const signature = Buffer.from(body.signature, "hex");
       requireThat(signature.length === expected.length && timingSafeEqual(expected, signature), "Invalid payment signature.", 403);
       const payment = await razorpay("payments/" + encodeURIComponent(reference));
       requireThat(payment.order_id === draft.gateway && payment.amount === bill.total * 100 && payment.currency === "INR" && payment.status === "captured",
@@ -342,6 +539,12 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
     }
     draft.paidRef = reference;
     draft.completed = id;
+    if (purchase.reward && rewardCost) {
+      (work.rewardUses ??= []).push({ campaign: purchase.reward, user: uid, order: id, amount: rewardCost, date: today() });
+    }
+    const paymentLabel = draft.payment === "Razorpay test" ? "Razorpay test payment" : "Simulated payment";
+    notify(work, uid, "purchase:" + id, plan ? "Your Campus Food membership is active" : "Campus Food order confirmed",
+      `${plan?.name ?? outlet.name} · ${money(bill.total)} · ${paymentLabel} · receipt ${reference}. Open Campus Food to view the details.`);
     return { id };
   } else if (type === "orderAdvance") {
     const order = work.orders.find(o => o.id === body.id);
@@ -428,6 +631,16 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
     requireThat(slots.includes(slot) && outlet.menu.some(d => d.id === dish && d.slots.includes(slot)), "Select a dish available for this meal period.");
     requireThat(!work.polls.some(p => p.outlet === outlet.id && p.slot === slot && p.date === date && p.confirmed !== undefined), "This menu was finalized by a student poll.");
     saveMenu(work, { outlet: outlet.id, date, slot, dish, source: "owner" });
+  } else if (type === "addDish") {
+    const outlet = owned(body.outlet);
+    const name = string(body.name, 70), slot = body.slot as Slot, image = string(body.image, 40);
+    requireThat(name && slots.includes(slot) && (!image || Object.hasOwn(ASSETS, image)), "Enter a dish name and meal period.");
+    requireThat(!outlet.menu.some(d => d.name.toLowerCase() === name.toLowerCase()), "This dish already exists.", 409);
+    requireThat(outlet.menu.length < 150, "This outlet has reached its menu capacity.", 409);
+    const group = slot === "Breakfast" ? slot : outlet.type === "FitMeals" ? "Protein meals" : slot;
+    outlet.menu.push({ id: rid(), name, group, image: image || undefined, slots: [slot], veg: body.diet === "Vegetarian",
+      price: number(body.price, 1, 10000), stock: number(body.stock, 0, 1000), ingredients: string(body.ingredients, 150),
+      protein: body.protein ? number(body.protein, 0, 150) : undefined, calories: body.calories ? number(body.calories, 1, 2500) : undefined });
   } else if (type === "dish" || type === "plan" || type === "capacity") {
     const outlet = owned(body.outlet);
     if (type === "capacity") outlet.capacity = number(body.capacity, 1, 500);
@@ -456,6 +669,7 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
     requireThat(application.name && /@(?:[a-z0-9-]+\.)*geu\.ac\.in$/i.test(application.email) && application.enrollment &&
       application.year && application.availability && application.motivation && DEPARTMENTS.includes(application.department), "Enter your Graphic Era email and all required application details.");
     work.applications.push(application);
+    notify(work, uid, "intern-apply:" + application.id, "Internship application received", `Your Campus Culinary Cafe application for ${application.department} is ready for campus review.`);
   } else if (type === "applicationReview") {
     staff();
     const application = work.applications.find(a => a.id === body.id);
@@ -469,6 +683,8 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
     requireThat(status === "Rejected" || student?.verified && /hotel management|bhm/i.test(student.course ?? ""), "Student eligibility needs verification.");
     application.status = status;
     if (status === "Approved") work.interns.push(seededIntern(application.user));
+    if (status === "Approved" || status === "Rejected") notify(work, application.user, "intern-decision:" + application.id, "Campus Culinary Cafe application update",
+      `Your internship application was ${status.toLowerCase()}. Open the Student Program page for details.`);
   } else if (type === "internTask" || type === "internClaim" || type === "internReport") {
     const i = work.interns.find(intern => intern.user === uid);
     requireThat(i, "An approved internship is required.", 403);
@@ -482,14 +698,23 @@ export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body:
       if (type === "internReport") i.reports.push({ text: note, at: stamp() });
       else i.claims.push({ id: rid(), note, amount: number(body.amount, 1, 10000), status: "Pending" });
     }
-  } else if (type === "internOversight") {
-    staff();
+  } else if (type === "internOversight" || type === "internTaskAssign") {
+    requireThat(actor.role === "admin" || (actor.role === "owner" && actor.outletId === "campus-culinary-cafe"),
+      "Campus admin or cafe supervisor access is required.", 403);
     const intern = work.interns.find(i => i.user === body.id);
     requireThat(intern, "Internship not found.", 404);
-    if (body.claim) {
+    if (type === "internTaskAssign") {
+      const title = string(body.title, 140);
+      requireThat(title, "Enter a task description.");
+      requireThat(!intern.tasks.some(task => !task.done && task.title.toLowerCase() === title.toLowerCase()), "An open task with this title already exists.", 409);
+      const task = { id: rid(), title, done: false };
+      intern.tasks.push(task);
+      notify(work, intern.user, "intern-task:" + task.id, "New internship task", title);
+    } else if (body.claim) {
       const claim = intern.claims.find(c => c.id === body.claim && c.status === "Pending");
       requireThat(claim, "Claim is not pending.", 409);
       claim.status = body.approved === true ? "Approved" : "Rejected";
+      notify(work, intern.user, "intern-claim:" + claim.id, "Internship reimbursement update", `Your ${money(claim.amount)} reimbursement request was ${claim.status.toLowerCase()}.`);
     } else {
       const stipend = number(body.stipend, 0, 100_000);
       Object.assign(intern, { stipend, paid: number(body.paid, 0, stipend), hours: number(body.hours, 0, 400),

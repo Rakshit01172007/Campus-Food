@@ -11,7 +11,7 @@ import { Admin, Partner, Profile, Program } from "./portals";
 import { Empty, Modal, SearchBox, campusRequest, readSaved, saveLocal, type Send } from "./ui";
 
 const initial: Snapshot = { actor: null, outlets: CATALOG, orders: [], memberships: [], polls: [], redemptions: [],
-  applications: [], interns: [], expenses: [], menus: [], students: [], partnership: "Proposed university collaboration", payments: "Simulated" };
+  applications: [], interns: [], expenses: [], menus: [], students: [], partnership: "Proposed university collaboration", payments: "Unavailable" };
 const routes = ["home", "directory", "fitmeals", "plans", "cart", "memberships", "profile", "partner", "admin", "program", "orders", "outlet", "offers", "polls"];
 const links = [
   ["home", "Order food", Utensils], ["plans", "Mess plans", TicketCheck], ["fitmeals", "FitMeals", Dumbbell],
@@ -84,7 +84,8 @@ export default function Page() {
       if (boot.current) await boot.current;
       const result = await campusRequest({ action, ...data });
       setState(result.state);
-      if (action === "verifyPin") setNotice({ text: "Meal PIN verified. One entitlement was deducted." });
+      if (typeof result.message === "string") setNotice({ text: result.message });
+      else if (action === "verifyPin") setNotice({ text: "Meal PIN verified. One entitlement was deducted." });
       else if (!["prepare", "complete", "scenario", "signOut", "redeem"].includes(action)) setNotice({ text: "Changes saved." });
       return result;
     } catch (err) {
@@ -137,7 +138,7 @@ export default function Page() {
     {view === "program" && <Program {...props} apply={id === "apply"} />}
     {view === "admin" && <Admin {...props} />}
     {view === "partner" && <Partner key={state.actor?.id} {...props} />}
-    {view === "profile" && <Profile {...props} />}
+    {view === "profile" && <Profile key={id || state.actor?.id} {...props} accountLink={id} />}
     {view === "offers" && <main className="page-shell narrow"><header className="page-title"><h1>Campus offers</h1></header>
       <section className="panel"><h2>Save ₹30 on food orders</h2><p>Apply CAMPUS30 at checkout when your food subtotal reaches ₹149.</p><button className="primary" onClick={() => go("directory")}>Browse participating outlets <ArrowRight size={16} /></button></section>
     </main>}

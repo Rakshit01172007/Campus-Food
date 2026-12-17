@@ -2,7 +2,7 @@
 
 import { useState, type FormEvent, type ReactNode } from "react";
 import { ArrowRight, CalendarDays, GraduationCap, LayoutDashboard, LogOut, ShieldCheck, Store } from "lucide-react";
-import { CAMPUS, dateLabel, DEPARTMENTS, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Slot } from "../lib/catalog";
+import { ASSETS, CAMPUS, dateLabel, DEPARTMENTS, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Slot } from "../lib/catalog";
 import type { Intern, Snapshot } from "../lib/model";
 import { Empty, FoodImage, SectionTitle, type Navigate, type Send } from "./ui";
 import { PollView } from "./market";
@@ -28,14 +28,41 @@ function Select({ name, label, choices }: { name: string; label: string; choices
   return <label className="field"><span>{label}</span><select name={name} required>{choices.map(c => <option key={c}>{c}</option>)}</select></label>;
 }
 
-export function Profile({ state, send, go, busy }: Props) {
+export function Profile({ state, send, go, busy, accountLink }: Props & { accountLink?: string }) {
   const actor = state.actor;
+  const [accountForm, setAccountForm] = useState("Sign in");
+  const [birthdayConsent, setBirthdayConsent] = useState(!!actor?.birthday);
+  const [linkAction, linkQuery] = (accountLink || "").split("?");
+  const tokenHash = new URLSearchParams(linkQuery).get("token_hash");
+  const showLink = !state.demo && (linkAction === "verify" || linkAction === "reset");
   async function enter(id: string, route: string) {
     if (await send("scenario", { id })) go(route);
   }
   return <main className="page-shell narrow"><header className="page-title"><h1>{actor ? "Your account" : "Welcome to Campus"}</h1>
-    <p>Competition demo accounts · use fictional details.</p></header>
-    {actor && <section className="panel"><div className="row"><div><h2>{actor.name}</h2><p>{actor.role === "student" && actor.verified ? "Verified demo student" : actor.role}</p><small>{actor.course}</small></div>
+    {state.demo && <p>Competition demo accounts · use fictional details.</p>}</header>
+    {showLink && <section className="panel"><h2>{linkAction === "reset" ? "Choose a new password" : "Verify your email"}</h2>
+      <Form busy={busy} label={linkAction === "reset" ? "Update password" : "Verify email"} action={async data => {
+        if (await send(linkAction === "reset" ? "authReset" : "authVerify", { ...data, tokenHash })) go("profile");
+      }}>
+        {linkAction === "reset" && <label className="field">New password<input name="password" required type="password" autoComplete="new-password" minLength={10} maxLength={72} /></label>}
+      </Form></section>}
+    {!state.demo && !actor && !showLink && <section className="panel">
+      {!state.authReady ? <p>Campus sign-in needs the Supabase project URL and publishable key.</p> : <>
+        <div className="form-buttons">{["Sign in", "Register", "Forgot password", "Resend verification"].map(label =>
+          <button key={label} className="outline" aria-pressed={accountForm === label} onClick={() => setAccountForm(label)}>{label}</button>)}</div>
+        <Form key={accountForm} busy={busy} label={accountForm} action={async data => {
+          const action = accountForm === "Register" ? "authSignup" : accountForm === "Forgot password" ? "authForgot" : accountForm === "Resend verification" ? "authResend" : "authLogin";
+          await send(action, data);
+        }}>
+          {accountForm === "Register" && <Field name="name" label="Full name" />}
+          <label className="field">Email<input name="email" type="email" required autoComplete="username" maxLength={254} /></label>
+          {["Register", "Sign in"].includes(accountForm) && <label className="field">Password<input name="password" type="password" required autoComplete={accountForm === "Register" ? "new-password" : "current-password"} minLength={accountForm === "Register" ? 10 : undefined} maxLength={72} /></label>}
+        </Form>
+        <p className="small muted">Outlet partners register here and request partner access after signing in.</p>
+      </>}
+    </section>}
+    {actor && <section className="panel"><div className="row"><div><h2>{actor.name}</h2><p>{actor.role === "student" && actor.verified ? "Verified campus student" : actor.role}</p>
+      {actor.email && <p>{actor.email}</p>}<small>{actor.course}</small></div>
       <button className="outline" disabled={busy} onClick={() => send("signOut")}><LogOut size={16} /> Sign out</button></div>
       <div className="form-buttons"><a className="outline" href="#orders">My orders</a><a className="outline" href="#memberships">My memberships</a>
         {(actor.role === "owner" || actor.role === "intern") && <a className="outline" href="#partner">Partner portal</a>}
@@ -43,8 +70,29 @@ export function Profile({ state, send, go, busy }: Props) {
     </section>}
     {actor?.role === "student" && !actor.verified && <section className="panel"><h2>Student enrollment</h2><p>{CAMPUS.name} · {actor.enrollment ?? "Not submitted"}</p>
       {actor.enrollment !== "Pending" && <Form label="Submit enrollment" busy={busy} action={d => send("enroll", d)}><Field name="name" label="Full name" value={actor.name} />
-        <Field name="course" label="Course" value={actor.course} /><Field name="enrollment" label="Demo enrollment number" /></Form>}</section>}
-    <section className="panel scenario-panel"><SectionTitle title="Demo access" description="Each scenario uses the same isolated demo workspace in this browser." />
+        <Field name="course" label="Course" value={actor.course} /><Field name="enrollment" label="Enrollment number" /></Form>}</section>}
+    {!state.demo && actor?.role === "student" && <section className="panel"><h2>Outlet partner registration</h2>
+      {actor.partnerRequest ? <p>Request pending campus review.</p> : <Form busy={busy} label="Request partner access" action={data => send("partnerApply", data)}>
+        <Field name="note" label="Outlet name and operating details" />
+      </Form>}</section>}
+    {actor?.role === "student" && <section className="panel"><h2>Campus rewards</h2>
+      <Form busy={busy} label="Save birthday preference" action={data => send("birthday", { ...data, consent: birthdayConsent })}>
+        <label className="check-grid"><span><input type="checkbox" checked={birthdayConsent} onChange={event => setBirthdayConsent(event.target.checked)} /> Use my birthday to check reward eligibility</span></label>
+        {birthdayConsent && <Field name="birthday" label="Birthday" type="date" value={actor.birthday} />}
+      </Form>
+      {!state.rewards?.length && <p>No rewards available yet.</p>}
+      {state.rewards?.map(reward => <article className="ops-row" key={reward.id}>
+        <h3>{reward.name}</h3><p>{reward.offer === "Discount" ? money(reward.amount) + " off" : "Complimentary " + reward.dishName} · {state.outlets.find(outlet => outlet.id === reward.outlet)?.name ?? "Campus outlets"}</p>
+        <p>{reward.redeemed ? "Redeemed on " + dateLabel(reward.redeemed.date) : "Available through " + dateLabel(reward.ends)}</p>
+      </article>)}
+    </section>}
+    {actor && <section className="panel"><h2>Notifications</h2>
+      {!state.notifications?.length && <p>No account notifications yet.</p>}
+      {state.notifications?.map(notice => <article className="ops-row" key={notice.id}>
+        <h3>{notice.title}</h3><p>{notice.message}</p><small>{dateLabel(notice.at)}</small>
+      </article>)}
+    </section>}
+    {state.demo && <section className="panel scenario-panel"><SectionTitle title="Demo access" description="Each scenario uses the same isolated demo workspace in this browser." />
       <div className="scenario-grid">
         <button disabled={busy} onClick={() => enter("student", "home")}><GraduationCap size={20} />Verified HM student<ArrowRight size={15} /></button>
         <button disabled={busy} onClick={() => enter("guest-student", "profile")}><GraduationCap size={20} />New student<ArrowRight size={15} /></button>
@@ -54,7 +102,7 @@ export function Profile({ state, send, go, busy }: Props) {
       <label className="field">Outlet owner scenario<select disabled={busy} value="" onChange={e => e.target.value && void enter("owner:" + e.target.value, "partner")}>
         <option value="" disabled>Choose an outlet owner</option>{state.outlets.map(o => <option value={o.id} key={o.id}>{o.name}</option>)}
       </select></label>
-    </section>
+    </section>}
   </main>;
 }
 
@@ -92,16 +140,17 @@ export function Partner({ state, send, go, busy }: Props) {
   const actor = state.actor;
   const intern = state.interns.find(i => i.user === actor?.id);
   const outlet = state.outlets.find(o => o.id === actor?.outletId);
-  if (actor?.role === "intern" && intern) return <InternHome intern={intern} send={send} busy={busy} />;
-  if (actor?.role !== "owner" || !outlet) return <main className="page-shell"><Empty title="Partner access required" text="Choose an outlet owner demo or an approved internship." ><button className="outline" onClick={() => go("profile")}>Demo accounts</button></Empty></main>;
+  if (actor?.role === "intern" && intern) return <InternHome intern={intern} notifications={state.notifications} send={send} busy={busy} />;
+  if (actor?.role !== "owner" || !outlet) return <main className="page-shell"><Empty title="Partner access required" text="Sign in as an outlet owner or approved intern." ><button className="outline" onClick={() => go("profile")}>Your account</button></Empty></main>;
   const revenue = state.orders.reduce((s, o) => s + o.bill.total - o.bill.delivery, 0) + state.memberships.reduce((s, m) => s + m.paid, 0);
   const expenses = state.expenses.reduce((s, e) => s + e.amount, 0);
   const ownSend = (action: string, data: Record<string, unknown>) => send(action, { ...data, outlet: outlet.id });
   const pollable = (slot: Slot) => outlet.menu.filter(d => d.slots.includes(slot) && !["Extras", "Drinks", "Sides"].includes(d.group));
   return <main className="page-shell ops"><header className="page-title"><h1>{outlet.name}</h1><p>Partner portal · outlet owner demo</p></header>
-    <div className="ops-layout"><nav className="ops-nav" aria-label="Owner tools">{["Overview", "Orders", "Menu & stock", ...(outlet.plans.length ? ["Memberships"] : []), "Voting & menus", ...(outlet.plans.length ? ["Redemption"] : []), "Expenses"].map(t =>
+    <div className="ops-layout"><nav className="ops-nav" aria-label="Owner tools">{["Overview", "Orders", "Menu & stock", ...(outlet.plans.length ? ["Memberships"] : []), "Voting & menus", ...(outlet.plans.length ? ["Redemption"] : []), "Expenses", ...(outlet.id === "campus-culinary-cafe" ? ["Internships"] : [])].map(t =>
       <button className={tab === t ? "active" : ""} key={t} onClick={() => setTab(t)}>{t}</button>)}</nav>
       <div className="ops-body">
+        {tab === "Internships" && <InternRoster interns={state.interns} send={send} busy={busy} />}
         {tab === "Overview" && <><div className="ops-metrics">
           {[["Today’s orders", state.orders.filter(o => dateLabel(o.at) === dateLabel(today())).length], ["Membership revenue & order sales", money(revenue)], ["Operating expenses", money(expenses)], ["Operating surplus", money(revenue - expenses)]].map(([label, value]) => <div className="panel" key={label}><small>{label}</small><strong>{value}</strong></div>)}
         </div><section className="panel"><SectionTitle title="Outlet capacity" description="Maximum concurrent memberships for this outlet." /><Form busy={busy} action={d => ownSend("capacity", d)}>
@@ -115,6 +164,18 @@ export function Partner({ state, send, go, busy }: Props) {
             {ORDER_STEPS[o.mode][o.step + 1] && <button className="outline" disabled={busy} onClick={() => send("orderAdvance", { id: o.id, step: o.step })}>Mark {ORDER_STEPS[o.mode][o.step + 1].toLowerCase()}</button>}</article>)}
         </section>}
         {tab === "Menu & stock" && <section className="panel"><SectionTitle title="Menu prices and inventory" />
+          <details className="ops-row"><summary>Add a dish</summary>
+            <Form busy={busy} label="Add dish" action={data => ownSend("addDish", data)}>
+              <Field name="name" label="Dish name" /><Select name="slot" label="Meal period" choices={["Breakfast", "Lunch", "Dinner"]} />
+              <Select name="diet" label="Diet" choices={["Vegetarian", "Non-vegetarian"]} />
+              <Field name="price" type="number" label="Price ₹" /><Field name="stock" type="number" label="Initial stock" />
+              <Field name="ingredients" label="Ingredients" required={false} />
+              {outlet.type === "FitMeals" && <><Field name="protein" type="number" label="Protein (g)" /><Field name="calories" type="number" label="Calories per serving" /></>}
+              <label className="field">Matching photo<select name="image"><option value="">No photo</option>
+                {Object.keys(ASSETS).sort().map(key => <option key={key} value={key}>{key.replaceAll("-", " ")}</option>)}
+              </select></label>
+            </Form>
+          </details>
           {outlet.menu.map(d => <Form className="inline-form ops-row" key={d.id} busy={busy} action={data => ownSend("dish", { ...data, id: d.id })}>
             <strong>{d.name}</strong><Field name="price" type="number" label="Price ₹" value={d.price} /><Field name="stock" type="number" label="Stock" value={d.stock} /></Form>)}
         </section>}
@@ -147,7 +208,7 @@ export function Partner({ state, send, go, busy }: Props) {
   </main>;
 }
 
-function InternHome({ intern, send, busy }: { intern: Intern; send: Send; busy: boolean }) {
+function InternHome({ intern, notifications, send, busy }: { intern: Intern; notifications: Snapshot["notifications"]; send: Send; busy: boolean }) {
   return <main className="page-shell narrow"><header className="page-title"><h1>My internship</h1><p>Partner portal · Campus Culinary Cafe</p></header>
     <section className="panel"><div className="row"><div><h2>Kitchen placement</h2><p>Supervisor · {intern.supervisor}</p></div><span className="badge">Approved</span></div>
       <p>{intern.shift} · {intern.attendance}</p><p>{intern.hours} training hours · {intern.tasks.filter(t => t.done).length} of {intern.tasks.length} tasks complete</p>
@@ -158,13 +219,61 @@ function InternHome({ intern, send, busy }: { intern: Intern; send: Send; busy: 
       {intern.reports.map((r, i) => <p key={i}>{dateLabel(r.at)} · {r.text}</p>)}</section>
     <section className="panel"><h2>Expense reimbursement</h2><Form busy={busy} action={d => send("internClaim", d)} label="Submit claim"><Field name="note" label="Expense description" /><Field name="amount" label="Amount ₹" type="number" /></Form>
       {intern.claims.map(c => <div className="row ops-row" key={c.id}><span>{c.note} · {money(c.amount)}</span><span className="badge">{c.status}</span></div>)}</section>
+    <section className="panel"><h2>Notifications</h2>{notifications?.length ? notifications.map(notice => <article className="ops-row" key={notice.id}><h3>{notice.title}</h3><p>{notice.message}</p></article>) : <p>No internship notifications yet.</p>}</section>
   </main>;
 }
 
+function InternRoster({ interns, send, busy }: { interns: Intern[]; send: Send; busy: boolean }) {
+  return <section className="panel"><SectionTitle title="Internship oversight" />
+    {!interns.length && <p>No approved interns yet.</p>}
+    {interns.map(i => <article className="ops-row" key={i.user}><h3>{i.name ?? "Intern"}</h3>
+      <Form busy={busy} action={d => send("internOversight", { ...d, id: i.user })}><Field name="shift" label="Shift" value={i.shift} /><Field name="attendance" label="Attendance" value={i.attendance} />
+        <Field name="hours" label="Training hours" value={i.hours} type="number" /><Field name="stipend" label="Monthly stipend ₹" value={i.stipend} type="number" />
+        <Field name="paid" label="Stipend paid ₹" value={i.paid} type="number" /><Field name="feedback" label="Feedback" value={i.feedback} /></Form>
+      <Form busy={busy} label="Assign task" action={d => send("internTaskAssign", { ...d, id: i.user })}><Field name="title" label="Task description" /></Form>
+      {i.tasks.map(task => <p key={task.id}>{task.title} · {task.done ? "Complete" : "Assigned"}</p>)}
+      {i.reports.map((r, index) => <p key={index}>{dateLabel(r.at)} · {r.text}</p>)}
+      {i.claims.map(c => <div className="ops-row" key={c.id}>{c.note} · {money(c.amount)} · {c.status}
+        {c.status === "Pending" && <div className="form-buttons"><button className="outline" disabled={busy} onClick={() => send("internOversight", { id: i.user, claim: c.id, approved: true })}>Approve claim</button>
+          <button className="outline" disabled={busy} onClick={() => send("internOversight", { id: i.user, claim: c.id, approved: false })}>Reject claim</button></div>}</div>)}</article>)}
+  </section>;
+}
+
 export function Admin({ state, send, busy }: Props) {
-  if (state.actor?.role !== "admin") return <main className="page-shell"><Empty title="Admin access required" text="Select the isolated campus admin demo from your account."><a className="outline" href="#profile">Demo accounts</a></Empty></main>;
+  const [campaignOutlet, setCampaignOutlet] = useState("");
+  const [campaignOffer, setCampaignOffer] = useState("Discount");
+  if (state.actor?.role !== "admin") return <main className="page-shell"><Empty title="Admin access required"><a className="outline" href="#profile">Your account</a></Empty></main>;
   return <main className="page-shell ops"><header className="page-title"><h1>Campus administration</h1><p>Admin portal · prototype records</p></header>
     <div className="admin-grid">
+      <section className="panel"><h2>Campus campaigns</h2>
+        <Form busy={busy} label="Create campaign" action={data => send("campaign", data)}>
+          <Field name="name" label="Campaign name" />
+          <Select name="audience" label="Audience" choices={["Birthday", "Campus"]} />
+          <label className="field">Offer<select name="offer" value={campaignOffer} onChange={e => setCampaignOffer(e.target.value)}><option>Discount</option><option>Add-on</option></select></label>
+          <label className="field">Outlet<select name="outlet" value={campaignOutlet} required={campaignOffer === "Add-on"} onChange={e => setCampaignOutlet(e.target.value)}>
+            <option value="">All outlets</option>{state.outlets.filter(o => o.active).map(outlet => <option key={outlet.id} value={outlet.id}>{outlet.name}</option>)}
+          </select></label>
+          {campaignOffer === "Discount" ? <Field name="amount" type="number" label="Discount ₹" /> : <label className="field">Complimentary dish<select name="dish" required>
+            <option value="">Choose a dish</option>{state.outlets.find(o => o.id === campaignOutlet)?.menu.map(dish => <option key={dish.id} value={dish.id}>{dish.name}</option>)}
+          </select></label>}
+          <Field name="budget" type="number" label="Campaign budget ₹" />
+          <Field name="minimum" type="number" label="Minimum subtotal ₹" value={0} />
+          <Field name="starts" type="date" label="Starts (IST)" value={today()} />
+          <Field name="ends" type="date" label="Ends (IST)" value={today(7)} />
+        </Form>
+        {state.campaigns?.map(c => <article className="ops-row" key={c.id}>
+          <h3>{c.name}</h3><p>{c.redemptions} redemptions · {money(c.spent)} of {money(c.budget)} spent</p>
+          <button className="outline" disabled={busy} onClick={() => send("campaignStatus", { id: c.id, enabled: !c.enabled })}>{c.enabled ? "Pause campaign" : "Resume campaign"}</button>
+        </article>)}
+      </section>
+      {!!state.partnerRequests?.length && <section className="panel"><h2>Partner requests</h2>
+        {state.partnerRequests.map(request => <article className="ops-row" key={request.id}>
+          <h3>{request.name}</h3><p>{request.email}</p><p>{request.partnerRequest}</p>
+          <Form busy={busy} label="Approve and assign outlet" action={data => send("partnerApprove", { id: request.id, outlet: data.outlet })}>
+            <label className="field">Outlet<select name="outlet" required>{state.outlets.map(outlet => <option key={outlet.id} value={outlet.id}>{outlet.name}</option>)}</select></label>
+          </Form>
+        </article>)}
+      </section>}
       <section className="panel"><SectionTitle title="Internship applications" description={state.applications.length + " applications"} />
         {!state.applications.length && <p>Applications appear after an eligible student submits one.</p>}
         {[...state.applications].reverse().map(a => <article className="ops-row" key={a.id}><div className="row"><h3>{a.name}</h3><span className="badge">{a.status}</span></div>
@@ -183,15 +292,7 @@ export function Admin({ state, send, busy }: Props) {
         {state.outlets.map(o => <div className="row ops-row" key={o.id}><strong>{o.name}</strong><button className="outline" disabled={busy} onClick={() => send("outletReview", { id: o.id, active: !o.active })}>{o.active ? "Hide listing" : "Approve listing"}</button></div>)}</section>
       <section className="panel"><SectionTitle title="University partnership" description={CAMPUS.address} /><Form busy={busy} action={d => send("partnership", d)}>
         <Field name="note" label="Demo partnership status" value={state.partnership} /></Form><p className="muted"><LayoutDashboard size={16} /> {state.payments} payments · local demo storage</p></section>
-      <section className="panel"><SectionTitle title="Internship oversight" />
-        {state.interns.map(i => <article className="ops-row" key={i.user}><h3>{state.students.find(s => s.id === i.user)?.name ?? "Intern"}</h3>
-          <Form busy={busy} action={d => send("internOversight", { ...d, id: i.user })}><Field name="shift" label="Shift" value={i.shift} /><Field name="attendance" label="Attendance" value={i.attendance} />
-            <Field name="hours" label="Training hours" value={i.hours} type="number" /><Field name="stipend" label="Monthly stipend ₹" value={i.stipend} type="number" />
-            <Field name="paid" label="Stipend paid ₹" value={i.paid} type="number" /><Field name="feedback" label="Feedback" value={i.feedback} /></Form>
-          {i.reports.map((r, index) => <p key={index}>{dateLabel(r.at)} · {r.text}</p>)}
-          {i.claims.map(c => <div className="ops-row" key={c.id}>{c.note} · {money(c.amount)} · {c.status}
-            {c.status === "Pending" && <div className="form-buttons"><button className="outline" disabled={busy} onClick={() => send("internOversight", { id: i.user, claim: c.id, approved: true })}>Approve claim</button>
-            <button className="outline" disabled={busy} onClick={() => send("internOversight", { id: i.user, claim: c.id, approved: false })}>Reject claim</button></div>}</div>)}</article>)}</section>
+      <InternRoster interns={state.interns} send={send} busy={busy} />
     </div>
   </main>;
 }

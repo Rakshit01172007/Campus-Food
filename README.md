@@ -1,44 +1,35 @@
-# Swiggy Campus
+# Campus Food
 
-Swiggy Campus is a locally runnable campus food marketplace prototype for Graphic Era (Deemed to be University), Dehradun. It combines independent mess and cafe ordering, regular meal memberships, FitMeals memberships, campus meal polls, order tracking, one-time meal redemption, and student kitchen internships. Demo outlet names, inventory, prices, nutrition and student records are fictional. This is not an official Swiggy product.
+Campus Food is a pilot marketplace for Graphic Era (Deemed to be University), Dehradun. The five outlets, their menus, delivery activity, and the proposed Campus Culinary Cafe partnership are illustrative.
 
 ## Run locally
 
-1. Install Node.js 22 or newer.
-2. Run `npm install`.
-3. Copy `.env.example` to `.env.local` and set the options you need.
-4. Run `npm run dev` and open http://localhost:3000.
+Use Node.js 22.13 or newer, install dependencies with `npm ci`, and copy `.env.example` to `.env.local`. Start with `npm run dev`. Campus Food opens at [localhost:3000](http://localhost:3000).
 
-Core demo flows work without credentials. Demo sessions, orders, votes, memberships and partner operations are stored server-side in `.campus-demo/campus-v1.sqlite` using Node's SQLite support. Keep this directory out of source control and back it up only if you want to retain local demo data. `CAMPUS_DEMO_ENABLED=false` disables the demo API. On Vercel, explicitly set `CAMPUS_DEMO_ENABLED=true` to enable this local/demo adapter; the durable production deployment should use Supabase.
+Use `CAMPUS_DEMO_ENABLED=true` in local development to try the demo accounts. Set it to `false` to use registered accounts. Production builds ignore the demo flag and require verified Supabase accounts for protected actions. The demo starts with simulated payments unless `CAMPUS_PAYMENT_MODE=razorpay_test` is set.
 
-## Main paths
+Application records are stored in `campus-v1.sqlite` under `CAMPUS_DATA_DIR`. Use a persistent writable disk and a single app instance on Render. Hosted Supabase Auth manages identity. The SQL schema and migrations are preparation for a separate hosted marketplace data adapter.
 
-- Home and nearby discovery: `/#home`
-- Provider directory: `/#messes`
-- FitMeals: `/#fitmeals`
-- Polls and weekly menus: `/#polls`
-- Student food program and cafe: `/#program`
-- Regular and FitMeals plans: `/#plans`
-- Student, owner, intern and admin profile/demo tools: `/#profile`
-- Partner operations: `/#partner`
-- Order tracking: `/#orders`
+## Supabase Auth and verification email
 
-Owner meal menus are scoped to Breakfast, Lunch or Dinner. Each pilot outlet has its own seven-day seed schedule and tomorrow polls. Mess and FitMeals polls require an active verified membership covering that meal. Cafe polls accept verified campus students. Poll totals refresh from the shared demo database every 15 seconds while the page is open.
+1. Set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in the server environment. The app does not need the Supabase secret API key or a Postgres password for authentication.
+2. In Supabase Auth, enable email signups and require email confirmation. Set **Site URL** to the app origin, for example `http://localhost:3000` during local testing, and update it to the HTTPS origin for deployment.
+3. Enable [custom SMTP](https://supabase.com/docs/guides/auth/auth-smtp). Use `smtp-relay.brevo.com`, port 587, the SMTP login from Brevo's SMTP settings, its SMTP key as the password, and your verified sender as the From address.
+4. In Auth → Email Templates, use [confirm-signup.html](supabase/email/confirm-signup.html) for Confirm signup and [reset-password.html](supabase/email/reset-password.html) for Reset password. Their links use Supabase's token hash and land on the relevant Campus Food form. Disable Brevo link tracking for these messages if it rewrites authentication links.
+5. Sign up and verify the intended admin account first. Copy its Auth user UUID from the dashboard into `CAMPUS_ADMIN_USER_IDS`. Restart the app and sign in. Students request enrollment verification before membership and reward access. Outlet partners create an account and request access from Profile, then an admin approves and assigns the outlet.
 
-Choose a delivery point from the location control. Geolocation is requested only after the student presses Use current location. The default school is Graphic Era in Dehradun; the selected delivery point is independent. Delivery is checked against the configured 3 km pilot radius and the outlet service area. The map uses OpenStreetMap tiles with attribution and provides a local schematic fallback if the tile service is unavailable. Coordinates and distance are straight-line estimates, not road-route estimates.
+## Razorpay and operational email
 
-## Payments and integrations
+Use matching `rzp_test_…` values in `RAZORPAY_KEY_ID` and `NEXT_PUBLIC_RAZORPAY_KEY_ID`. The test secret belongs in `RAZORPAY_KEY_SECRET`. Checkout verifies the provider order ID, signature, amount, currency and captured status before recording an order or starting a fixed-term membership. Membership purchases use one-time payments.
 
-With no Razorpay keys configured, checkout is explicitly simulated and does not charge a payment method. Optional Razorpay Test Mode is enabled by server-only `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`; the browser key ID may be exposed as `NEXT_PUBLIC_RAZORPAY_KEY_ID`. Do not use live credentials for this prototype. The payment adapter verifies the checkout signature and capture status on the server.
+Set `BREVO_SMTP_USER`, `BREVO_SMTP_PASSWORD` and `BREVO_SMTP_FROM` on the app server for welcome, order, membership, internship, reward, and account notifications. Configure a scheduler to POST to `/api/mail` with `Authorization: Bearer <CAMPUS_MAIL_JOB_TOKEN>`. Choose a random token of at least 32 characters. The job queues eligible membership expiry and reward messages and sends at most 10 queued messages per call. Campus events and delivery state are stored separately from order success. A failed or uncertain SMTP attempt is held for operator investigation to prevent automatic duplicate sends.
 
-Google Maps/Places/Geocoding/Routes variables are documented placeholders only; those APIs are not wired into this prototype. Enabling them requires an authorized, billing-enabled Google project and restricted keys, which were not supplied or activated. The working map uses OpenStreetMap tiles with attribution; set `NEXT_PUBLIC_MAP_PROVIDER=schematic` to use its local fallback. Distance checks use straight-line coordinates. Swiggy MCP credentials/connectors are not included in this workspace, so Swiggy network data or operational systems are not accessed.
+## Maps and competition MCP
 
-## Supabase setup
+Manual pin selection, browser GPS, saved addresses, OpenStreetMap and straight-line serviceability work without Google. To enable Google explicitly, set both `CAMPUS_GOOGLE_MAPS_ENABLED=true` and `NEXT_PUBLIC_GOOGLE_MAPS_ENABLED=true`. Configure `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY` for Maps Embed with origin restrictions, `GOOGLE_MAPS_SERVER_API_KEY` for Geocoding, and `GOOGLE_MAPS_ROUTES_API_KEY` for driving estimates. Use restricted keys and set quotas in Google Cloud before enabling requests. Estimates supplement the campus delivery boundary.
 
-The SQL schema and migrations describe the production data model; the prototype currently uses the local SQLite demo adapter and does not connect to Supabase Auth or a hosted database. In a Supabase project, apply `supabase/schema.sql` first, then migrations `003_campus_marketplace.sql` and `004_meal_specific_cafe_polls.sql` in order. Review the policies for the project's auth configuration and test them before enabling real users. Set the Supabase URL and public anon key for the application adapter, and keep the service-role key on the server only. Applying SQL locally or connecting a project requires database credentials, which are not present here.
+The [Food for Thought 2.0 brief](https://www.foodforthoughtchallenge.in/) evaluates applicable Swiggy MCP usage. An authorized competition connector and tool documentation are needed before wiring it to discovery or ordering.
 
-Brevo variables are listed for Supabase Auth SMTP configuration. Email verification is not sent by the local demo adapter; demo student and owner roles are pre-seeded.
+## Verification
 
-## Validation
-
-Run `npm run lint`, `npm run typecheck`, `npm test` and `npm run build`. See `TEST_REPORT.md` for the latest recorded results, and `KNOWN_LIMITATIONS.md` for demo boundaries and service dependencies. Playwright responsive screenshots cover the six requested viewport widths and representative discovery, membership and student-program screens.
+Run `npm run lint`, `npm run typecheck`, `npm run build`, and `npm test`. The Playwright suite runs against an isolated local workspace with simulated payments. Provider smoke checks and integration gaps are recorded in [TEST_REPORT.md](TEST_REPORT.md).

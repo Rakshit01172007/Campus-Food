@@ -203,6 +203,34 @@ test("university cafe order, HM approval, limited intern access and claims", asy
   await expect(page.getByText("Training apron · ₹150")).toBeVisible();
 });
 
+test("birthday rewards require consent, eligibility and a single successful redemption", async ({ request }) => {
+  await request.get("/api/campus");
+  const campaign = { name: "Birthday Cafe Offer", audience: "Birthday", offer: "Discount", outlet: "campus-brew-cafe",
+    minimum: 50, amount: 20, budget: 20, starts: today(), ends: today(7) };
+  await action(request, "campaign", campaign, 403);
+  await scenario(request, "admin");
+  const created = await action(request, "campaign", campaign);
+  const id = created.state.campaigns![0].id;
+  await scenario(request, "student");
+  const purchase = { outlet: campaign.outlet, mode: "Pickup", items: [{ id: "sandwich", qty: 1 }], reward: id };
+  await action(request, "prepare", { key: crypto.randomUUID(), purchase }, 400);
+  const profile = await action(request, "birthday", { birthday: "2000-" + today().slice(5), consent: true });
+  expect(profile.state.rewards?.map(reward => reward.id)).toContain(id);
+  const key = crypto.randomUUID();
+  const prepared = await action(request, "prepare", { key, purchase });
+  const repeat = await action(request, "prepare", { key, purchase });
+  expect(repeat.draft?.id).toBe(prepared.draft?.id);
+  await action(request, "prepare", { key: crypto.randomUUID(), purchase }, 409);
+  const paid = await action(request, "complete", { id: prepared.draft!.id });
+  expect(paid.state.orders[0].bill.total).toBe(39);
+  expect(paid.state.rewards?.[0].redeemed?.order).toBe(paid.id);
+  expect(paid.state.notifications?.some(notice => notice.title === "Campus Food order confirmed")).toBe(true);
+  await action(request, "prepare", { key: crypto.randomUUID(), purchase }, 409);
+  const admin = await scenario(request, "admin");
+  expect(admin.state.campaigns?.[0]).toMatchObject({ spent: 20, redemptions: 1 });
+  expect(admin.state.students.find(student => student.id === "student")?.birthday).toBeUndefined();
+});
+
 test("responsive screenshots and horizontal overflow", async ({ page }) => {
   const screenshots = process.env.CAMPUS_SCREENSHOT_DIR;
   await open(page, "home");
@@ -253,5 +281,5 @@ test("responsive screenshots and horizontal overflow", async ({ page }) => {
   expect(breakfastPollChoices).toContain("Besan Chilla & Curd");
   expect(breakfastPollChoices).not.toContain("Soya Rice Bowl");
   if (screenshots) await page.screenshot({ path: join(screenshots, "fitclub-voting-390.png"), fullPage: false });
-  expect(CATALOG.map(o => o.menu.length)).toEqual([18, 14, 14, 13, 12]);
+  expect(CATALOG.map(o => o.menu.length)).toEqual([23, 21, 14, 13, 12]);
 });
