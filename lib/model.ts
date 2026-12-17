@@ -1,0 +1,26 @@
+import { DELIVERY_FEE, OFFER, type Address, type Mode, type Outlet, type Slot } from "./catalog";
+
+export type Role = "student" | "owner" | "admin" | "intern";
+export type Actor = { role: Role; name: string; id: string; outletId?: string; course?: string; verified?: boolean; enrollment?: "Pending" | "Verified" | "Rejected" };
+export type Line = { id: string; name: string; qty: number; price: number };
+export type Bill = { subtotal: number; discount: number; delivery: number; total: number };
+export type Order = { id: string; user: string; outlet: string; lines: Line[]; mode: Mode; address?: Address; at: string; step: number; rider?: string; pickupTime?: string; bill: Bill; payment: "Simulated" | "Razorpay test"; reference: string };
+export type Membership = { id: string; user: string; outlet: string; planId: string; name: string; mode: Mode; fee: number; slots: Slot[]; total: number; remaining: number; start: string; expiry: string; status: "Active" | "Paused" | "Cancelled"; reference: string; paid: number; at: string };
+export type Poll = { id: string; outlet: string; slot: Slot; date: string; close: string; options: string[]; counts: number[]; confirmed?: number; closed?: boolean; myVote?: number };
+export type Redemption = { id: string; code: string; user: string; outlet: string; membership: string; slot: Slot; date: string; expires: number; used?: boolean; order?: string };
+export type Application = { id: string; user: string; name: string; email: string; enrollment: string; course: string; year: string; department: string; availability: string; motivation: string; contact: string; status: "Submitted" | "Under review" | "Approved" | "Rejected" | "Enrolled" };
+export type Intern = { user: string; supervisor: string; stipend: number; paid: number; shift: string; attendance: string; hours: number; feedback: string; tasks: { id: string; title: string; done: boolean }[]; reports: { text: string; at: string }[]; claims: { id: string; note: string; amount: number; status: "Pending" | "Approved" | "Rejected" }[] };
+export type Expense = { id: string; outlet: string; category: string; note: string; amount: number; date: string };
+export type Daily = { outlet: string; date: string; slot: Slot; dish: string; source?: "seed" | "owner" | "poll" };
+export type Snapshot = {
+  actor: Actor | null; outlets: Outlet[]; orders: Order[]; memberships: Membership[]; polls: Poll[];
+  redemptions: Redemption[]; applications: Application[]; interns: Intern[]; expenses: Expense[];
+  menus: Daily[]; students: Actor[]; partnership: string; payments: "Simulated" | "Razorpay test";
+};
+export type Purchase = { outlet: string; items: { id: string; qty: number }[]; planId?: string; mode: Mode; address?: Address; pickupTime?: string; coupon?: string };
+
+export function billFor(subtotal: number, mode: Mode, coupon: string | undefined, membership: boolean): Bill {
+  const discount = !membership && coupon?.toUpperCase() === OFFER && subtotal >= 149 ? 30 : 0;
+  const delivery = mode === "Delivery" && !membership ? DELIVERY_FEE : 0;
+  return { subtotal, discount, delivery, total: subtotal - discount + delivery };
+}
