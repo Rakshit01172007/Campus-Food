@@ -304,6 +304,7 @@ svg { flex-shrink: 0; vertical-align: middle; }
   .checkout-page { padding-bottom: 86px; }
   .pay-bar { position: fixed; z-index: 6; bottom: calc(55px + env(safe-area-inset-bottom)); left: 0; right: 0; padding: 8px var(--gutter); box-shadow: 0 -1px 0 var(--line); background: white; }
   .pay-bar .pay { min-width: 138px; }
+  .checkout-status,.checkout-hint { position: fixed; z-index: 7; bottom: calc(117px + env(safe-area-inset-bottom)); left: var(--gutter); right: var(--gutter); margin: 0; box-shadow: 0 2px 10px #0002; }
   .ops-layout { grid-template-columns: minmax(0,1fr); }
   .ops-nav { display: flex; overflow: auto; }
   .inline-form { gap: 5px; grid-template-columns: minmax(0,1fr) minmax(50px,60px) minmax(42px,52px) auto; }
@@ -428,3 +429,12 @@ svg { flex-shrink: 0; vertical-align: middle; }
   .staff-topbar .wordmark strong { font-size:1rem; }
   .staff-topbar .outline { padding-inline:7px; }
 }
+
+.menu-editor-form { margin:12px 0; min-width:min(420px,64vw); }
+.menu-editor-name,.menu-upload { display:flex; align-items:center; gap:12px; }
+.menu-editor-name > span { display:block; width:44px; height:44px; flex:0 0 44px; overflow:hidden; border-radius:8px; }
+.menu-upload-preview { width:104px; height:83px; flex:0 0 104px; overflow:hidden; border-radius:8px; border:1px solid var(--line); }
+.menu-upload input[type="file"] { max-width:100%; }
+.menu-editor-form textarea { min-height:76px; }
+.dish-list-price { color:var(--muted); margin-left:7px; font-size:.86rem; }
+@media(max-width:500px) { .menu-upload { align-items:flex-start; flex-direction:column; } .menu-upload-preview { flex-basis:auto; } }

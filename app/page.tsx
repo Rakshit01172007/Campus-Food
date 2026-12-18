@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, Dumbbell, GraduationCap, Home, MapPin, PackageCheck, ShoppingBag, TicketCheck, UserRound, Utensils, Vote, X } from "lucide-react";
-import { CAMPUS, CATALOG, money, type Address, type Outlet, type Plan } from "../lib/catalog";
+import { CATALOG, dishPrice, money, type Address, type Outlet, type Plan } from "../lib/catalog";
 import type { Snapshot } from "../lib/model";
 import { LocationPanel } from "./location";
 import { HomeMarket, OutletPage, Plans, Polls, type Cart } from "./market";
@@ -37,6 +37,34 @@ export default function Page() {
   const boot = useRef<ReturnType<typeof campusRequest> | null>(null);
   const actionLock = useRef(false);
   const revision = useRef(0);
+  const canLocate = loaded && (!!state.actor || !!state.demo);
+
+  useEffect(() => {
+    if (!canLocate || address || !navigator.geolocation) return;
+    let cancelled = false;
+    navigator.geolocation.getCurrentPosition(position => {
+      if (cancelled) return;
+      const next: Address = { label: "Current location", source: "gps", lat: position.coords.latitude,
+        lng: position.coords.longitude, accuracy: position.coords.accuracy };
+      setAddress(next); saveLocal("campus03-location", next);
+    }, () => {}, { timeout: 8000, maximumAge: 60000 });
+    return () => { cancelled = true; };
+  }, [canLocate, address]);
+
+  useEffect(() => {
+    if (address?.source !== "gps" || address.label !== "Current location") return;
+    const controller = new AbortController();
+    const params = new URLSearchParams({ mode: "reverse", lat: String(address.lat), lng: String(address.lng) });
+    void fetch("/api/location?" + params, { signal: controller.signal }).then(async response => {
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!controller.signal.aborted && data.results?.[0]?.label) {
+        const next = { ...address, label: data.results[0].label as string };
+        setAddress(next); saveLocal("campus03-location", next);
+      }
+    }).catch(() => undefined);
+    return () => controller.abort();
+  }, [address]);
 
   useEffect(() => {
     function fromHash() { setRoute(location.hash.slice(1) || "home"); }
@@ -121,7 +149,10 @@ export default function Page() {
   const plan = selected?.plans.find(p => p.id === planChoice?.id);
   const count = cart?.items.reduce((n, i) => n + i.qty, 0) ?? 0;
   const foodOutlet = state.outlets.find(o => o.id === cart?.outlet);
-  const total = cart?.items.reduce((n, i) => n + (foodOutlet?.menu.find(d => d.id === i.id)?.price ?? 0) * i.qty, 0) ?? 0;
+  const total = cart?.items.reduce((n, i) => {
+    const dish = foodOutlet?.menu.find(d => d.id === i.id);
+    return n + (dish ? dishPrice(dish) : 0) * i.qty;
+  }, 0) ?? 0;
   const initials = state.actor?.name.split(" ").slice(0, 2).map(word => word[0]).join("") ?? "";
   const props = { state, send, go, busy };
   const searching = view === "home" || view === "directory" || view === "fitmeals";
@@ -175,7 +206,7 @@ export default function Page() {
   return <>
     <header className="site-header"><div className="header-inner">
       <a className="wordmark" href="#home" aria-label="Campus Food home" onClick={() => setQuery("")}><span className="mark"><Utensils size={19} /></span><strong>campus<span>food</span><i>.</i></strong></a>
-      <button className="location-btn" onClick={() => setLocationOpen(true)}><MapPin size={21} /><span><strong>{CAMPUS.short}<ChevronDown size={14} /></strong><small>{address?.label ?? CAMPUS.area}</small></span></button>
+      <button className="location-btn" onClick={() => setLocationOpen(true)}><MapPin size={21} /><span><strong>{address?.label ?? "Choose location"}<ChevronDown size={14} /></strong><small>{address ? "Change location" : "Search or use GPS"}</small></span></button>
       <div className="header-search"><SearchBox id="market-search" value={query} set={search} placeholder="Search dishes, outlets or meal plans" /></div>
       <div className="header-actions"><a className="profile-icon" aria-label={state.actor ? "Profile for " + state.actor.name : "Demo accounts"} href="#profile">{initials || <UserRound size={19} />}</a>
         <button className="cart-icon" onClick={foodCart} aria-label={`Cart, ${count} items`}><ShoppingBag size={20} /><span>Cart</span>{count > 0 && <b>{count}</b>}</button></div>
@@ -183,12 +214,12 @@ export default function Page() {
     <nav className="service-strip" aria-label="Food services"><div>{links.map(([key, label, Icon]) => <a key={key} className={shownRoute === key ? "active" : ""}
       href={"#" + key} onClick={() => setQuery("")}><Icon size={17} />{label}</a>)}</div></nav></header>
     <div className="mobile-search"><SearchBox value={query} set={search} placeholder="Search dishes or outlets" /></div>
-    {searching && <HomeMarket key={view} outlets={state.outlets.filter(o => o.active)} address={address} go={go} query={query} setQuery={setQuery} variant={view} />}
+    {searching && <HomeMarket key={view} outlets={state.outlets.filter(o => o.active)} address={address} chooseLocation={() => setLocationOpen(true)} go={go} query={query} setQuery={setQuery} variant={view} />}
     {view === "outlet" && (outlet ? <OutletPage key={outlet.id} outlet={outlet} state={state} address={address} cart={cart} change={change} go={go} send={send} buy={buy} busy={busy} /> :
       <main className="page-shell"><Empty title="Outlet unavailable"><a className="outline" href="#directory">Browse food outlets</a></Empty></main>)}
     {view === "cart" && <Checkout key={(plan?.id ?? selected?.id) || "empty"} outlet={selected} plan={plan} cart={planChoice ? null : cart} address={address} change={change} locate={() => setLocationOpen(true)} send={send} go={go} done={done} state={state} />}
     {view === "plans" && <main className="page-shell"><header className="page-title"><h1>Campus meal plans</h1><p>Compare regular mess memberships and FitMeals by outlet.</p></header><Plans outlets={state.outlets.filter(o => o.active)} buy={buy} /></main>}
-    {view === "orders" && <Orders state={state} id={id} go={go} />}
+    {view === "orders" && <Orders state={state} id={id} go={go} busy={busy} send={send} />}
     {view === "memberships" && <Memberships state={state} send={send} busy={busy} go={go} />}
     {view === "polls" && <Polls state={state} send={send} busy={busy} go={go} />}
     {view === "program" && <Program {...props} apply={id === "apply"} />}
@@ -199,7 +230,7 @@ export default function Page() {
       <section className="panel"><h2>Save ₹30 on food orders</h2><p>Apply CAMPUS30 at checkout when your food subtotal reaches ₹149.</p><button className="primary" onClick={() => go("directory")}>Browse participating outlets <ArrowRight size={16} /></button></section>
     </main>}
     {!routes.includes(view) && <main className="page-shell"><Empty title="This page is unavailable"><a className="primary" href="#home">Campus home</a></Empty></main>}
-    <footer className="footer"><div><strong>Campus Food</strong><p>Independent Food for Thought competition prototype.</p></div><span>Graphic Era · Dehradun</span></footer>
+    <footer className="footer"><div><strong>Campus Food</strong><p>Independent Food for Thought competition prototype.</p></div></footer>
     {count > 0 && view === "outlet" && <button className="floating-cart" onClick={foodCart}><ShoppingBag size={19} /><span>{count} {count === 1 ? "item" : "items"} · {money(total)}</span><strong>View cart <ArrowRight size={16} /></strong></button>}
     <nav className="bottom-nav" aria-label="Mobile navigation">{mobileLinks.map(([key, label, Icon]) => <a key={key}
       className={shownRoute === key || shownRoute === "plans" && key === "memberships" ? "active" : ""} href={"#" + key} onClick={() => setQuery("")}><Icon size={20} /><span>{label}</span></a>)}</nav>

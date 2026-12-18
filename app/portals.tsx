@@ -2,10 +2,11 @@
 
 import { useState, type FormEvent, type ReactNode } from "react";
 import { ArrowRight, CalendarDays, GraduationCap, LogOut, ShieldCheck, Store } from "lucide-react";
-import { ASSETS, CAMPUS, dateLabel, DEPARTMENTS, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Slot } from "../lib/catalog";
+import { CAMPUS, dateLabel, DEPARTMENTS, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Slot } from "../lib/catalog";
 import type { Intern, Snapshot } from "../lib/model";
 import { Empty, FoodImage, Modal, SectionTitle, type Navigate, type Send } from "./ui";
 import { PollView } from "./market";
+import { MenuEditor } from "./menu-editor";
 import { BarReport, PortalFrame, RangePicker, RecordTable, RevenueReport, StatCards, completed, findRecords, recordDay, usePortalRange } from "./ops-dashboard";
 
 type Props = { state: Snapshot; send: Send; go: Navigate; busy: boolean };
@@ -142,7 +143,7 @@ export function Partner({ state, send, go, busy }: Props) {
   const active = state.memberships.filter(row => row.status === "Active" && row.expiry > today());
   const mess = outlet.type !== "Cafe";
   const ownSend = (action: string, data: Record<string, unknown>) => send(action, { ...data, outlet: outlet.id });
-  const pollable = (slot: Slot) => outlet.menu.filter(d => d.slots.includes(slot) && !["Extras", "Drinks", "Sides"].includes(d.group));
+  const pollable = (slot: Slot) => outlet.menu.filter(d => !d.archived && d.slots.includes(slot) && !["Extras", "Drinks", "Sides"].includes(d.group));
   const tabs = ["Overview", "Orders", "Menu & stock", ...(mess ? ["Memberships"] : []), "Voting & menus", ...(mess ? ["Redemption"] : []),
     "Transactions", "Expenses", "Feedback", ...(outlet.id === "campus-culinary-cafe" ? ["Internships"] : [])];
   const search = (name: string) => <label className="field">{name}<input type="search" value={query} onChange={event => setQuery(event.target.value)} /></label>;
@@ -181,33 +182,7 @@ export function Partner({ state, send, go, busy }: Props) {
                   {row.step === 0 ? "Accept order" : "Mark " + ORDER_STEPS[row.mode][row.step + 1].toLowerCase()}</button>],
             }))} />
         </section>}
-        {tab === "Menu & stock" && <section className="panel"><SectionTitle title="Menu prices and inventory" />
-          {search("Search dishes")}
-          <details className="ops-row"><summary>Add a dish</summary>
-            <Form busy={busy} label="Add dish" action={data => ownSend("addDish", data)}>
-              <Field name="name" label="Dish name" /><Select name="slot" label="Meal period" choices={["Breakfast", "Lunch", "Dinner"]} />
-              <Select name="diet" label="Diet" choices={["Vegetarian", "Non-vegetarian"]} />
-              <Field name="price" type="number" label="Price ₹" /><Field name="stock" type="number" label="Initial stock" />
-              <Field name="ingredients" label="Ingredients" required={false} />
-              {outlet.type === "FitMeals" && <><Field name="protein" type="number" label="Protein (g)" /><Field name="calories" type="number" label="Calories per serving" /></>}
-              <label className="field">Matching photo<select name="image"><option value="">No photo</option>
-                {Object.keys(ASSETS).sort().map(key => <option key={key} value={key}>{key.replaceAll("-", " ")}</option>)}
-              </select></label>
-            </Form>
-          </details>
-          <RecordTable headers={["Dish", "Price", "Stock", "Availability", "Edit"]} empty="No dishes match your search."
-            rows={outlet.menu.filter(dish => match(dish.name, dish.group)).map(dish => ({ id: dish.id, cells: [
-              dish.name, money(dish.price), dish.stock, dish.stock > 0 ? "Available" : "Sold out",
-              <details key="edit"><summary>Edit dish</summary><Form busy={busy} label="Save dish" action={data => ownSend("dish", { ...data, id: dish.id })}>
-                <Field name="name" label="Dish name" value={dish.name} /><Field name="price" type="number" label="Price ₹" value={dish.price} />
-                <Field name="stock" type="number" label="Available stock (0 for sold out)" value={dish.stock} />
-                <label className="field">Diet<select name="diet" defaultValue={dish.veg ? "Vegetarian" : "Non-vegetarian"}><option>Vegetarian</option><option>Non-vegetarian</option></select></label>
-                <Field name="ingredients" label="Ingredients" value={dish.ingredients} required={false} />
-                <label className="field">Dish image<select name="image" defaultValue={dish.image ?? ""}><option value="">No photo</option>
-                  {Object.keys(ASSETS).sort().map(key => <option key={key} value={key}>{key.replaceAll("-", " ")}</option>)}</select></label>
-              </Form></details>,
-            ] }))} />
-        </section>}
+        {tab === "Menu & stock" && <MenuEditor outlet={outlet} send={send} busy={busy} />}
         {tab === "Memberships" && mess && <section className="panel"><SectionTitle title="Membership plans" description={active.length + " active memberships"} />
           {[null, ...outlet.plans].map(plan => <details className="ops-row" key={plan?.id ?? "new"}><summary>{plan?.name ?? "Create membership plan"}</summary>
             <Form busy={busy} label={plan ? "Save plan" : "Create plan"} action={data => ownSend("plan", { ...data, id: plan?.id,
@@ -226,7 +201,7 @@ export function Partner({ state, send, go, busy }: Props) {
             <Form action={d => ownSend("menu", { ...d, tomorrow: d.date === "Tomorrow" })} label="Publish menu" busy={busy}>
               <Select name="date" label="Meal date" choices={["Today", "Tomorrow"]} />
               <label className="field"><span>Meal</span><select name="slot" value={menuSlot} onChange={event => setMenuSlot(event.target.value as Slot)}>{["Breakfast", "Lunch", "Dinner"].map(slot => <option key={slot}>{slot}</option>)}</select></label>
-              <label className="field">Dish<select name="dish" key={menuSlot}>{outlet.menu.filter(d => d.slots.includes(menuSlot)).map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>
+              <label className="field">Dish<select name="dish" key={menuSlot}>{outlet.menu.filter(d => !d.archived && d.slots.includes(menuSlot)).map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>
             </Form></section>
           {mess && <section className="panel"><SectionTitle title="Seven-day rotating meals" description="Set the default menu for each day. Published menus and confirmed polls take priority." />
             <label className="field">Rotation meal period<select value={rotationSlot} onChange={event => setRotationSlot(event.target.value as Slot)}>

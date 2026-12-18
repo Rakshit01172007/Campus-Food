@@ -3,11 +3,12 @@ import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { ASSETS, CATALOG, canDeliver, DEPARTMENTS, distance, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Address, type Mode, type Slot } from "./catalog";
+import { ASSETS, CATALOG, canDeliver, canOrderDish, DEPARTMENTS, dishPrice, distance, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Address, type Dish, type MealCategory, type Mode, type Plan, type Slot } from "./catalog";
 import { billFor, type Actor, type Application, type AuditEntry, type Bill, type Campaign, type Daily, type Expense, type Intern, type Line, type Membership, type Order, type PartnershipRecord, type PaymentReview, type Poll, type Purchase, type Redemption, type RewardUse, type Snapshot, type SupportTicket } from "./model";
 import { authConfigured, demoMode, loadVerifiedUsers, type SupabaseUser } from "./supabase-auth";
 import type { MailEvent } from "./campus-mail";
 import { hostedStorage, hostedTransaction } from "./campus-store";
+import { optimizeMenuImage, saveMenuImage } from "./menu-images";
 
 const rid = randomUUID;
 const stamp = () => new Date().toISOString();
@@ -17,7 +18,8 @@ const modes: Mode[] = ["Delivery", "Pickup", "Dine-in"];
 const fileRoot = process.env.CAMPUS_DATA_DIR || process.env.CAMPUS_DEMO_DIR || (process.env.VERCEL ? join(tmpdir(), "campus-demo") : join(process.cwd(), ".campus-demo"));
 const file = join(fileRoot, "campus-v1.sqlite");
 const admin = "admin";
-type Draft = { id: string; user: string; dedupe: string; purchase: Purchase; bill: Bill; lines: Line[]; at: number; payment: Order["payment"]; gateway?: string; completed?: string; paidRef?: string; rewardCost?: number };
+type Draft = { id: string; user: string; dedupe: string; purchase: Purchase; bill: Bill; lines: Line[]; at: number; payment: Order["payment"]; gateway?: string; completed?: string; paidRef?: string; rewardCost?: number;
+  fingerprint?: string; planTerms?: Plan; superseded?: boolean };
 type Db = {
   sessions: Record<string, { workspace: string; actor: string | null; until: number }>;
   workspaces: Record<string, Workspace>;
@@ -316,11 +318,13 @@ export function accountSnapshot(ctx: ReturnType<typeof registeredAccount>) {
   return { ...snapshot(ctx.work, ctx.staffSetup ? null : ctx.actor), staffSetup: ctx.staffSetup };
 }
 
+const razorpayKey = () => (process.env.RAZORPAY_KEY_ID || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID)?.trim();
+const razorpaySecret = () => process.env.RAZORPAY_KEY_SECRET?.trim();
+const testPairConfigured = () => /^rzp_test_[a-zA-Z0-9]+$/.test(razorpayKey() ?? "") && !!razorpaySecret();
+
 function paymentMode(): Snapshot["payments"] {
-  const serverKey = process.env.RAZORPAY_KEY_ID || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
-  const browserKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
   if (demoMode() && process.env.CAMPUS_PAYMENT_MODE !== "razorpay_test") return "Simulated";
-  return serverKey?.startsWith("rzp_test_") && serverKey === browserKey && process.env.RAZORPAY_KEY_SECRET ? "Razorpay test" : "Unavailable";
+  return testPairConfigured() ? "Razorpay test" : "Unavailable";
 }
 
 export function snapshot(work: Workspace, actor: Actor | null): Snapshot {
@@ -340,7 +344,8 @@ export function snapshot(work: Workspace, actor: Actor | null): Snapshot {
   }) : [];
   return {
     actor: actor && intern && actor.role === "student" ? { ...actor, role: "intern" } : actor,
-    outlets: work.outlets.filter(o => o.active || isAdmin || o.id === ownOutlet),
+    outlets: work.outlets.filter(o => o.active || isAdmin || o.id === ownOutlet)
+      .map(o => o.id === ownOutlet || isAdmin ? o : { ...o, menu: o.menu.filter(dish => !dish.archived) }),
     orders: work.orders.filter(own),
     memberships: work.memberships.filter(own),
     redemptions: work.redemptions.filter(r => r.user === uid),
@@ -359,6 +364,8 @@ export function snapshot(work: Workspace, actor: Actor | null): Snapshot {
     feedback: ownOutlet ? (work.support ?? []).filter(ticket => ticket.outlet === ownOutlet && ticket.rating).map(({ id, order, message, at, rating }) => ({ id, order, message, at, rating })) : [],
     paymentReviews: isAdmin ? work.paymentReviews : undefined,
     partnershipRecord: isAdmin ? work.partnershipRecord : undefined,
+    pendingPayments: uid ? work.drafts.filter(d => d.user === uid && d.payment === "Razorpay test" && d.gateway && !d.completed)
+      .slice(-10).reverse().map(d => ({ id: d.id, outlet: d.purchase.outlet, total: d.bill.total, plan: !!d.purchase.planId, at: new Date(d.at).toISOString() })) : [],
     partnership: work.partnership, payments: paymentMode(), demo: demoMode(), authReady: authConfigured(),
     partnerRequests: isAdmin ? work.users.filter(u => u.partnerRequest).map(({ id, name, email, partnerRequest }) => ({ id, name, email, partnerRequest })) : [],
     rewards, campaigns: isAdmin ? (work.campaigns ?? []).map(c => {
@@ -384,13 +391,18 @@ function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string)
   const address = input.mode === "Delivery" ? validateAddress(input.address) : undefined;
   if (address) requireThat(canDeliver(outlet, address), "This address is outside the pilot delivery area.");
   const purchase: Purchase = { outlet: outlet.id, mode: input.mode, address, items: [], coupon: string(input.coupon, 24), pickupTime: string(input.pickupTime, 40) };
+  const holds = work.drafts.filter(d => d.id !== draftId && !d.completed && !d.superseded &&
+    d.payment === "Razorpay test" && d.purchase.outlet === outlet.id && Date.now() - d.at < quoteLifetime);
+  const reserved = (id: string) => holds.filter(row => !row.purchase.planId)
+    .reduce((sum, row) => sum + row.lines.filter(line => line.id === id).reduce((total, line) => total + line.qty, 0), 0);
   let lines: Line[];
   const plan = outlet.plans.find(p => p.id === input.planId);
   if (input.planId) {
     requireThat(plan && actor.verified, "This plan requires a verified campus student.");
     const active = work.memberships.filter(m => m.outlet === outlet.id && m.expiry > today() && m.status !== "Cancelled");
     requireThat(!active.some(m => m.user === actor.id && m.planId === plan.id), "You already have this membership.");
-    requireThat(active.length < outlet.capacity, "Membership capacity is full.");
+    requireThat(!holds.some(d => d.user === actor.id && d.purchase.planId === plan.id), "This membership already has an open payment.", 409);
+    requireThat(active.length + holds.filter(d => d.purchase.planId).length < outlet.capacity, "Membership capacity is full.");
     purchase.planId = plan.id;
     lines = [{ id: plan.id, name: plan.name, price: plan.price, qty: 1 }];
   } else {
@@ -399,8 +411,8 @@ function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string)
     lines = input.items.map(row => {
       const dish = outlet.menu.find(d => d.id === row?.id);
       const qty = number(row?.qty, 1, 12);
-      requireThat(dish && dish.stock >= qty, "A dish is unavailable or has insufficient stock.");
-      return { id: dish.id, name: dish.name, price: dish.price, qty };
+      requireThat(dish && canOrderDish(dish) && dish.stock - reserved(dish.id) >= qty, "A dish is unavailable or has insufficient stock.");
+      return { id: dish.id, name: dish.name, price: dishPrice(dish), qty };
     });
     purchase.items = lines.map(({ id, qty }) => ({ id, qty }));
   }
@@ -411,13 +423,13 @@ function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string)
     const campaign = work.campaigns?.find(c => c.id === input.reward);
     requireThat(campaign && !plan && !purchase.coupon && eligibleReward(campaign, actor) && (!campaign.outlet || campaign.outlet === outlet.id) && subtotal >= campaign.minimum, "This reward is unavailable for the selected order.");
     requireThat(!work.rewardUses?.some(use => use.campaign === campaign.id && use.user === actor.id), "This reward was already redeemed.", 409);
-    const held = work.drafts.filter(d => d.id !== draftId && !d.completed && d.purchase.reward === campaign.id && Date.now() - d.at < quoteLifetime);
+    const held = work.drafts.filter(d => d.id !== draftId && !d.completed && !d.superseded && d.purchase.reward === campaign.id && Date.now() - d.at < quoteLifetime);
     requireThat(!held.some(d => d.user === actor.id), "This reward is already held by an open checkout. Finish that checkout or wait for it to expire.", 409);
     let addOn: Line | undefined;
     if (campaign.offer === "Add-on") {
       const item = outlet.menu.find(d => d.id === campaign.dish);
       const ordered = lines.find(row => row.id === item?.id)?.qty ?? 0;
-      requireThat(item && item.stock > ordered, "The complimentary item is unavailable.");
+      requireThat(item && canOrderDish(item) && item.stock - reserved(item.id) > ordered, "The complimentary item is unavailable.");
       addOn = { id: item.id, name: item.name + " (complimentary)", qty: 1, price: 0 };
       rewardCost = campaign.amount;
       discount = 0;
@@ -435,7 +447,8 @@ function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string)
 }
 
 async function razorpay(path: string, payload?: object) {
-  const encoded = Buffer.from((process.env.RAZORPAY_KEY_ID || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID) + ":" + process.env.RAZORPAY_KEY_SECRET).toString("base64");
+  requireThat(testPairConfigured(), "Razorpay Test Mode credentials are not configured.", 503);
+  const encoded = Buffer.from(razorpayKey() + ":" + razorpaySecret()).toString("base64");
   let res: Response;
   try {
     res = await fetch("https://api.razorpay.com/v1/" + path, { method: payload ? "POST" : "GET",
@@ -444,8 +457,95 @@ async function razorpay(path: string, payload?: object) {
   } catch {
     throw new Problem("Razorpay Test Mode could not be reached. Try again.", 502);
   }
-  requireThat(res.ok, "Razorpay test service is unavailable. Try again.", 502);
+  requireThat(res.status !== 401 && res.status !== 403, "Razorpay rejected the Test Mode credentials. Contact the campus team.", 503);
+  requireThat(res.ok, "Razorpay could not complete this request. Check the payment status before retrying.", 502);
   return res.json();
+}
+
+type ProviderPayment = { id: string; order_id: string; amount: number; currency: string; status: string; amount_refunded: number };
+
+function amountInPaise(draft: Draft) { return Math.round(draft.bill.total * 100); }
+
+function checkoutDraft(draft: Draft) {
+  return { id: draft.id, bill: draft.bill, payment: draft.payment, gateway: draft.gateway, completed: draft.completed,
+    key: draft.payment === "Razorpay test" ? razorpayKey() : undefined };
+}
+
+async function openGatewayOrder(draft: Draft) {
+  // If the prior response was lost, look up the saved receipt before creating an order.
+  const lookup = await razorpay("orders?count=10&receipt=" + encodeURIComponent(draft.id)) as {
+    items: { id: string; amount: number; currency: string; receipt: string }[];
+  };
+  const order = lookup.items.find(row => row.receipt === draft.id) ?? await razorpay("orders", {
+    amount: amountInPaise(draft), currency: "INR", receipt: draft.id, partial_payment: false,
+  });
+  requireThat(/^order_[a-zA-Z0-9]+$/.test(order.id) && order.amount === amountInPaise(draft) &&
+    order.currency === "INR" && order.receipt === draft.id, "Razorpay returned an invalid order.", 502);
+  draft.gateway = order.id;
+}
+
+function verifyCallback(draft: Draft, body: Record<string, unknown>) {
+  const reference = string(body.paymentId, 80);
+  requireThat(/^pay_[a-zA-Z0-9]+$/.test(reference) && body.orderId === draft.gateway &&
+    typeof body.signature === "string" && /^[a-f0-9]{64}$/i.test(body.signature), "Invalid payment confirmation.", 403);
+  const expected = createHmac("sha256", razorpaySecret()!).update(draft.gateway + "|" + reference).digest();
+  requireThat(timingSafeEqual(expected, Buffer.from(body.signature, "hex")), "Invalid payment signature.", 403);
+  return reference;
+}
+
+async function findProviderPayment(draft: Draft, reference?: string) {
+  const matches = (payment: ProviderPayment) => payment.order_id === draft.gateway && payment.amount === amountInPaise(draft) && payment.currency === "INR";
+  const list: ProviderPayment[] = reference
+    ? [await razorpay("payments/" + encodeURIComponent(reference))]
+    : (await razorpay("orders/" + draft.gateway + "/payments")).items;
+  requireThat(!reference || list[0]?.id === reference && matches(list[0]), "The payment does not match the checkout.", 409);
+  const captured = list.find(payment => matches(payment) && payment.status === "captured" && payment.amount_refunded === 0);
+  if (captured) return { payment: captured };
+  const authorized = list.find(payment => matches(payment) && payment.status === "authorized");
+  if (authorized) {
+    // Some Test Mode accounts are set to manual capture.
+    let capturedPayment: ProviderPayment;
+    try {
+      capturedPayment = await razorpay("payments/" + authorized.id + "/capture", { amount: amountInPaise(draft), currency: "INR" });
+    } catch (reason) {
+      capturedPayment = await razorpay("payments/" + authorized.id);
+      if (capturedPayment.status === "authorized") throw reason;
+    }
+    if (matches(capturedPayment) && capturedPayment.id === authorized.id && capturedPayment.status === "captured" &&
+      capturedPayment.amount_refunded === 0) return { payment: capturedPayment };
+  }
+  return { pending: !!authorized || list.some(p => p.status === "created"), failed: list.some(p => p.status === "failed"),
+    refunded: list.some(p => p.status === "refunded" || p.amount_refunded > 0) };
+}
+
+function completePurchase(work: Workspace, draft: Draft, reference: string) {
+  if (draft.completed) return;
+  requireThat(!work.drafts.some(row => row.paidRef === reference), "This payment was already used.", 409);
+  const { purchase, bill, lines, rewardCost, user } = draft;
+  const outlet = work.outlets.find(row => row.id === purchase.outlet);
+  const plan = draft.planTerms ?? outlet?.plans.find(row => row.id === purchase.planId);
+  const id = rid();
+  if (purchase.planId) {
+    requireThat(plan, "The paid membership needs campus support to restore its plan details.", 409);
+    const total = plan.slots.length * plan.days;
+    work.memberships.push({ id, user, outlet: purchase.outlet, planId: plan.id, name: plan.name, mode: purchase.mode, fee: plan.fee,
+      slots: plan.slots, total, remaining: total, start: today(), expiry: today(30), status: "Active", reference, paid: bill.total, at: stamp() });
+  } else {
+    for (const line of lines) {
+      const dish = outlet?.menu.find(row => row.id === line.id);
+      if (dish) dish.stock = Math.max(0, dish.stock - line.qty);
+    }
+    work.orders.push({ id, user, outlet: purchase.outlet, lines, mode: purchase.mode, address: purchase.address, pickupTime: purchase.pickupTime,
+      at: stamp(), step: 0, bill, reference, payment: draft.payment });
+  }
+  draft.paidRef = reference;
+  draft.completed = id;
+  if (purchase.reward && rewardCost) {
+    (work.rewardUses ??= []).push({ campaign: purchase.reward, user, order: id, amount: rewardCost, date: today() });
+  }
+  const paymentLabel = draft.payment === "Razorpay test" ? "Razorpay test payment" : "Simulated payment";
+  notify(work, user, "purchase:" + id, plan ? "Your Campus Food membership is active" : "Your Campus Food order is confirmed",
+    `${plan?.name ?? outlet?.name ?? "Campus outlet"} · ${money(bill.total)} · ${paymentLabel} · receipt ${reference}. Open CampusFood to view the receipt.`);
 }
 
 const riders = [
@@ -454,7 +554,7 @@ const riders = [
   { name: "Arun · simulated", lat: 30.2661, lng: 77.9993 },
 ];
 
-export async function act(ctx: { work: Workspace; actor: Actor | null; session?: Db["sessions"][string] }, body: Record<string, unknown>) {
+export async function act(ctx: { work: Workspace; actor: Actor | null; session?: Db["sessions"][string] }, body: Record<string, unknown>, image?: File) {
   const { work, actor, session } = ctx;
   const type = string(body.action);
   if (type === "signOut" && session) { session.actor = null; return {}; }
@@ -595,69 +695,84 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     requireThat(customer, "Use a student account to check out.", 403);
     const dedupe = string(body.key, 80);
     requireThat(dedupe.length >= 12, "Checkout request needs a unique reference.");
-    const existing = work.drafts.find(p => p.dedupe === dedupe && p.user === uid);
-    if (existing) {
-      requireThat(Date.now() - existing.at < quoteLifetime || existing.completed, "This checkout expired. Review your cart again.", 409);
-      return { draft: existing };
-    }
-    const { purchase, bill, lines, rewardCost } = quote(work, actor, body.purchase as Purchase);
+    const input = body.purchase as Purchase;
+    requireThat(input && typeof input === "object", "Checkout details are missing.");
+    const fingerprint = createHash("sha256").update(JSON.stringify({
+      outlet: input.outlet, mode: input.mode, planId: input.planId,
+      address: input.mode === "Delivery" ? [input.address?.lat, input.address?.lng, input.address?.label] : undefined,
+      pickupTime: input.mode === "Pickup" ? input.pickupTime : undefined, coupon: input.coupon, reward: input.reward,
+      items: Array.isArray(input.items) ? input.items.map(row => [row?.id, row?.qty]).sort() : [],
+    })).digest("hex");
     const payment = paymentMode();
     requireThat(payment !== "Unavailable", "Razorpay Test Mode needs server configuration.", 503);
-    const draft: Draft = { id: rid(), user: uid, dedupe, purchase, bill, lines, at: Date.now(), payment, rewardCost };
-    if (draft.payment === "Razorpay test") {
-      const response = await razorpay("orders", { amount: bill.total * 100, currency: "INR", receipt: draft.id });
-      requireThat(typeof response.id === "string", "Razorpay did not return an order.", 502);
-      draft.gateway = response.id;
+    const keyed = work.drafts.find(row => row.dedupe === dedupe && row.user === uid);
+    requireThat(!keyed?.fingerprint || keyed.fingerprint === fingerprint, "This checkout reference belongs to a different cart.", 409);
+    if (keyed?.completed) return { draft: checkoutDraft(keyed) };
+    const existing = keyed && !keyed.superseded ? keyed : payment === "Razorpay test" ? work.drafts.find(row =>
+      row.user === uid && !row.completed && !row.superseded && row.fingerprint === fingerprint && row.payment === payment) : undefined;
+    if (existing && Date.now() - existing.at < quoteLifetime) return { draft: checkoutDraft(existing) };
+    if (existing?.payment === "Razorpay test") {
+      // Recover a provider order whose creation response never reached CampusFood.
+      if (!existing.gateway) {
+        const lookup = await razorpay("orders?count=10&receipt=" + encodeURIComponent(existing.id)) as { items: { receipt: string; id: string }[] };
+        existing.gateway = lookup.items.find(row => row.receipt === existing.id && /^order_[a-zA-Z0-9]+$/.test(row.id))?.id;
+      }
+      if (existing.gateway) {
+        const status = await findProviderPayment(existing);
+        if (status.payment) {
+          completePurchase(work, existing, status.payment.id);
+          return { draft: checkoutDraft(existing) };
+        }
+        requireThat(!status.pending, "Your previous payment is still pending. Check its status before trying again.", 409);
+      }
+      existing.superseded = true;
+      existing.dedupe = "superseded:" + existing.id;
+    } else if (existing) {
+      throw new Problem("This checkout expired. Start a new checkout.", 409);
     }
+    const { purchase, bill, lines, plan, rewardCost } = quote(work, actor, input);
+    const draft: Draft = { id: rid(), user: uid, dedupe, fingerprint, purchase, bill, lines, at: Date.now(), payment, rewardCost,
+      planTerms: plan && structuredClone(plan) };
     work.drafts.push(draft);
-    return { draft };
-  } else if (type === "complete") {
-    const draft = work.drafts.find(p => p.id === body.id && p.user === uid);
+    return { draft: checkoutDraft(draft) };
+  } else if (type === "openPayment") {
+    const draft = work.drafts.find(row => row.id === body.id && row.user === uid);
+    requireThat(customer && draft?.payment === "Razorpay test", "Checkout session not found.", 404);
+    if (draft.completed) return { draft: checkoutDraft(draft) };
+    requireThat(!draft.superseded && Date.now() - draft.at < quoteLifetime, "This checkout expired. Start a new checkout.", 409);
+    if (!draft.gateway) await openGatewayOrder(draft);
+    else {
+      const status = await findProviderPayment(draft);
+      if (status.payment) completePurchase(work, draft, status.payment.id);
+      else requireThat(!status.pending, "Payment is already pending. Check its status before paying again.", 409);
+    }
+    return { draft: checkoutDraft(draft) };
+  } else if (type === "complete" || type === "paymentStatus") {
+    const draft = work.drafts.find(row => row.id === body.id && row.user === uid);
     requireThat(customer && draft, "Checkout session not found.", 404);
-    if (draft.completed) return { id: draft.completed };
-    requireThat(draft.payment !== "Simulated" || demoMode(), "Simulated checkout is disabled.", 403);
-    requireThat(Date.now() - draft.at < quoteLifetime, "This checkout expired. Review your cart again.");
-    const { purchase, bill, lines, outlet, plan, rewardCost } = quote(work, actor, draft.purchase, draft.id);
-    requireThat(bill.subtotal === draft.bill.subtotal && bill.discount === draft.bill.discount &&
-      bill.delivery === draft.bill.delivery && bill.total === draft.bill.total &&
-      lines.length === draft.lines.length && lines.every((line, index) => {
-        const saved = draft.lines[index];
-        return line.id === saved.id && line.name === saved.name && line.price === saved.price && line.qty === saved.qty;
-      }),
-      "Items or prices changed. Review your cart again.", 409);
-    let reference = "SIM-" + draft.id.slice(0, 8);
+    if (draft.completed) return { id: draft.completed, isPlan: !!draft.purchase.planId };
     if (draft.payment === "Razorpay test") {
-      requireThat(draft.gateway, "Test checkout is missing its Razorpay order.", 409);
-      requireThat(paymentMode() === "Razorpay test", "Test payment verification is unavailable.", 503);
-      reference = string(body.paymentId, 80);
-      const expected = createHmac("sha256", process.env.RAZORPAY_KEY_SECRET!).update(draft.gateway + "|" + reference).digest();
-      requireThat(/^pay_[a-zA-Z0-9]+$/.test(reference) && typeof body.signature === "string" && /^[a-f0-9]{64}$/i.test(body.signature), "Invalid payment confirmation.", 403);
-      const signature = Buffer.from(body.signature, "hex");
-      requireThat(signature.length === expected.length && timingSafeEqual(expected, signature), "Invalid payment signature.", 403);
-      const payment = await razorpay("payments/" + encodeURIComponent(reference));
-      requireThat(payment.order_id === draft.gateway && payment.amount === bill.total * 100 && payment.currency === "INR" && payment.status === "captured",
-        "Payment capture is pending or could not be verified.", 409);
-      requireThat(!work.drafts.some(p => p.paidRef === reference), "This payment was already used.", 409);
-    }
-    const id = rid();
-    if (plan) {
-      const total = plan.slots.length * plan.days;
-      work.memberships.push({ id, user: uid, outlet: outlet.id, planId: plan.id, name: plan.name, mode: purchase.mode, fee: plan.fee,
-        slots: plan.slots, total, remaining: total, start: today(), expiry: today(30), status: "Active", reference, paid: bill.total, at: stamp() });
+      requireThat(draft.gateway, "This checkout has no Razorpay order yet.", 409);
+      requireThat(testPairConfigured(), "Razorpay Test Mode credentials are not configured.", 503);
+      const reference = type === "complete" ? verifyCallback(draft, body) : undefined;
+      const status = await findProviderPayment(draft, reference);
+      if (!status.payment) return { paymentStatus: status.refunded ? "refunded" : status.pending ? "pending" : status.failed ? "failed" : "unpaid",
+        message: status.refunded ? "Razorpay shows this payment was refunded." : status.pending ? "Razorpay is still processing the payment. Check again shortly." :
+          status.failed ? "Razorpay reports a failed payment. You can retry from the cart." : "Razorpay has not captured a payment for this checkout." };
+      completePurchase(work, draft, status.payment.id);
     } else {
-      for (const line of lines) outlet.menu.find(d => d.id === line.id)!.stock -= line.qty;
-      work.orders.push({ id, user: uid, outlet: outlet.id, lines, mode: purchase.mode, address: purchase.address, pickupTime: purchase.pickupTime,
-        at: stamp(), step: 0, bill, reference, payment: draft.payment });
+      requireThat(demoMode() && type === "complete", "Simulated checkout is disabled.", 403);
+      requireThat(Date.now() - draft.at < quoteLifetime, "This checkout expired. Review your cart again.");
+      const { bill, lines } = quote(work, actor, draft.purchase, draft.id);
+      requireThat(bill.subtotal === draft.bill.subtotal && bill.discount === draft.bill.discount &&
+        bill.delivery === draft.bill.delivery && bill.total === draft.bill.total && lines.length === draft.lines.length &&
+        lines.every((line, index) => {
+          const saved = draft.lines[index];
+          return line.id === saved.id && line.name === saved.name && line.price === saved.price && line.qty === saved.qty;
+        }), "Items or prices changed. Review your cart again.", 409);
+      completePurchase(work, draft, "SIM-" + draft.id.slice(0, 8));
     }
-    draft.paidRef = reference;
-    draft.completed = id;
-    if (purchase.reward && rewardCost) {
-      (work.rewardUses ??= []).push({ campaign: purchase.reward, user: uid, order: id, amount: rewardCost, date: today() });
-    }
-    const paymentLabel = draft.payment === "Razorpay test" ? "Razorpay test payment" : "Simulated payment";
-    notify(work, uid, "purchase:" + id, plan ? "Your Campus Food membership is active" : "Campus Food order confirmed",
-      `${plan?.name ?? outlet.name} · ${money(bill.total)} · ${paymentLabel} · receipt ${reference}. Open Campus Food to view the details.`);
-    return { id };
+    return { id: draft.completed, isPlan: !!draft.purchase.planId, message: "Payment verified. Your receipt is ready." };
   } else if (type === "orderAdvance") {
     const order = work.orders.find(o => o.id === body.id);
     requireThat(order, "Order not found.", 404);
@@ -713,7 +828,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const slot = body.slot as Slot;
     requireThat(slots.includes(slot), "Choose a valid meal period.");
     const options = Array.isArray(body.options) ? [...new Set(body.options)] as string[] : [];
-    requireThat(options.length >= 2 && options.length <= 8 && options.every(id => outlet.menu.some(d => d.id === id && d.slots.includes(slot) && d.group !== "Extras" && d.group !== "Drinks" && d.group !== "Sides")), "Choose two to eight dishes available for this meal period.");
+    requireThat(options.length >= 2 && options.length <= 8 && options.every(id => outlet.menu.some(d => d.id === id && !d.archived && d.slots.includes(slot) && d.group !== "Extras" && d.group !== "Drinks" && d.group !== "Sides")), "Choose two to eight dishes available for this meal period.");
     const date = today(1);
     requireThat(!work.polls.some(p => p.outlet === outlet.id && p.slot === slot && p.date === date && (p.confirmed !== undefined || p.counts.some(Boolean))), "A poll with results already exists for this meal.", 409);
     work.polls = work.polls.filter(p => !(p.outlet === outlet.id && p.slot === slot && p.date === date));
@@ -741,7 +856,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const dish = string(body.dish);
     const date = body.dateISO ? string(body.dateISO, 10) : body.tomorrow === true ? today(1) : today();
     requireThat(validDate(date) && date >= today() && date <= today(6), "Choose a date in the next seven days.");
-    requireThat(slots.includes(slot) && outlet.menu.some(d => d.id === dish && d.slots.includes(slot)), "Select a dish available for this meal period.");
+    requireThat(slots.includes(slot) && outlet.menu.some(d => d.id === dish && !d.archived && d.slots.includes(slot)), "Select a dish available for this meal period.");
     requireThat(!work.polls.some(p => p.outlet === outlet.id && p.slot === slot && p.date === date && p.confirmed !== undefined), "This menu was finalized by a student poll.");
     saveMenu(work, { outlet: outlet.id, date, slot, dish, source: "owner" });
   } else if (type === "rotation") {
@@ -749,7 +864,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const slot = body.slot as Slot;
     const dishes = body.dishes;
     requireThat(outlet.type !== "Cafe" && slots.includes(slot) && Array.isArray(dishes) && dishes.length === 7 &&
-      dishes.every(id => outlet.menu.some(dish => dish.id === id && dish.slots.includes(slot))), "Choose seven valid dishes for this meal period.");
+      dishes.every(id => outlet.menu.some(dish => dish.id === id && !dish.archived && dish.slots.includes(slot))), "Choose seven valid dishes for this meal period.");
     const perOutlet = (work.rotations ??= {})[outlet.id] ??= {};
     // The form starts on today's date; store each choice at its corresponding rotation index.
     const start = rotationDay(today()) % 7;
@@ -761,17 +876,48 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const hours = string(body.hours, 100);
     requireThat(hours.length >= 5, "Enter operating hours.");
     outlet.hours = hours;
-  } else if (type === "addDish") {
+  } else if (type === "addDish" || type === "dish" || type === "archiveDish") {
     const outlet = owned(body.outlet);
-    const name = string(body.name, 70), slot = body.slot as Slot, image = string(body.image, 40);
-    requireThat(name && slots.includes(slot) && (!image || Object.hasOwn(ASSETS, image)), "Enter a dish name and meal period.");
-    requireThat(!outlet.menu.some(d => d.name.toLowerCase() === name.toLowerCase()), "This dish already exists.", 409);
-    requireThat(outlet.menu.length < 150, "This outlet has reached its menu capacity.", 409);
-    const group = slot === "Breakfast" ? slot : outlet.type === "FitMeals" ? "Protein meals" : slot;
-    outlet.menu.push({ id: rid(), name, group, image: image || undefined, slots: [slot], veg: body.diet === "Vegetarian",
-      price: number(body.price, 1, 10000), stock: number(body.stock, 0, 1000), ingredients: string(body.ingredients, 150),
-      protein: body.protein ? number(body.protein, 0, 150) : undefined, calories: body.calories ? number(body.calories, 1, 2500) : undefined });
-  } else if (type === "dish" || type === "plan" || type === "capacity") {
+    const previous = outlet.menu.find(d => d.id === body.id);
+    if (type !== "addDish") requireThat(previous, "Dish not found.", 404);
+    if (type === "archiveDish") {
+      confirmed();
+      requireThat(typeof body.archived === "boolean", "Select a menu visibility status.");
+      const dish = previous!;
+      requireThat(body.archived || !outlet.menu.some(row => row.id !== dish.id && !row.archived && row.name.toLowerCase() === dish.name.toLowerCase()),
+        "A listed dish already uses this name.", 409);
+      dish.archived = body.archived;
+    } else {
+      const price = number(body.price, 1, 10_000);
+      const stock = number(body.stock, 0, 1000);
+      if (type === "dish" && body.name === undefined && !image) {
+        const dish = previous!;
+        requireThat(dish.discountedPrice === undefined || dish.discountedPrice < price, "Update the discount before lowering the selling price.");
+        Object.assign(dish, { price, stock });
+      } else {
+        const name = string(body.name, 70);
+        const meal = (body.mealCategory ?? body.slot ?? previous?.mealCategory ?? previous?.slots[0]) as MealCategory;
+        const group = string(body.group, 60) || previous?.group || meal;
+        const stockPhoto = body.image === undefined ? previous?.image : string(body.image, 40) || undefined;
+        requireThat(name && (slots.includes(meal as Slot) || meal === "Snacks") &&
+          (!stockPhoto || Object.hasOwn(ASSETS, stockPhoto)), "Enter a dish name, food category and meal category.");
+        requireThat(!outlet.menu.some(d => d.id !== previous?.id && !d.archived && d.name.toLowerCase() === name.toLowerCase()), "This dish already exists.", 409);
+        requireThat(previous || outlet.menu.length < 150, "This outlet has reached its menu capacity.", 409);
+        const discountedPrice = body.discountedPrice ? number(body.discountedPrice, 1, price - 1) : undefined;
+        const values: Dish = { id: previous?.id ?? rid(), name, group, price, discountedPrice, stock,
+          slots: meal === "Snacks" ? [] : previous && !previous.mealCategory && previous.slots[0] === meal ? previous.slots : [meal],
+          mealCategory: meal, veg: body.diet === "Vegetarian", image: stockPhoto, ingredients: string(body.ingredients, 550),
+          protein: body.protein ? number(body.protein, 0, 150) : undefined,
+          calories: body.calories ? number(body.calories, 1, 2500) : undefined,
+          available: body.availability !== "Sold out", archived: previous?.archived,
+          photo: body.removePhoto === "on" ? undefined : previous?.photo,
+        };
+        if (image) values.photo = await saveMenuImage(outlet.id, await optimizeMenuImage(image));
+        if (previous) Object.assign(previous, values);
+        else outlet.menu.push(values);
+      }
+    }
+  } else if (type === "plan" || type === "capacity") {
     const outlet = owned(body.outlet);
     if (type === "capacity") outlet.capacity = number(body.capacity, 1, 500);
     else if (type === "plan") {
@@ -789,16 +935,6 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
         const values = { name, price, slots: mealSlots, days, fee };
         if (plan) Object.assign(plan, values);
         else outlet.plans.push({ id: rid(), ...values });
-      }
-    } else {
-      const dish = outlet.menu.find(d => d.id === body.id);
-      requireThat(dish, "Dish not found.", 404);
-      Object.assign(dish, { price: number(body.price, 1, 10000), stock: number(body.stock, 0, 1000) });
-      if (body.name !== undefined) {
-        const name = string(body.name, 70);
-        const image = string(body.image, 40);
-        requireThat(name && (!image || Object.hasOwn(ASSETS, image)) && !outlet.menu.some(row => row.id !== dish.id && row.name.toLowerCase() === name.toLowerCase()), "Choose a unique dish name and a supported image.");
-        Object.assign(dish, { name, image: image || undefined, ingredients: string(body.ingredients, 150), veg: body.diet === "Vegetarian" });
       }
     }
   } else if (type === "expense") {

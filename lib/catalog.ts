@@ -2,7 +2,17 @@ export type Point = { lat: number; lng: number };
 export type Address = Point & { label: string; source: "demo" | "gps" | "pin" | "google"; accuracy?: number };
 export type Mode = "Delivery" | "Pickup" | "Dine-in";
 export type Slot = "Breakfast" | "Lunch" | "Dinner";
-export type Dish = { id: string; name: string; group: string; price: number; veg: boolean; slots: Slot[]; image?: string; ingredients?: string; protein?: number; calories?: number; stock: number };
+export type MealCategory = Slot | "Snacks";
+export type Dish = { id: string; name: string; group: string; price: number; veg: boolean; slots: Slot[]; image?: string; ingredients?: string; protein?: number; calories?: number; stock: number;
+  mealCategory?: MealCategory; discountedPrice?: number; photo?: string; available?: boolean; archived?: boolean };
+export const dishPrice = (dish: Dish) => dish.discountedPrice ?? dish.price;
+export const canOrderDish = (dish: Dish) => !dish.archived && dish.available !== false && dish.stock > 0;
+
+export function menuImageURL(path?: string) {
+  const origin = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  return origin && path && /^[a-z0-9-]+\/[a-f0-9-]{36}\.webp$/.test(path)
+    ? origin.replace(/\/$/, "") + "/storage/v1/object/public/campus-food-menu/" + path : undefined;
+}
 export type Plan = { id: string; name: string; price: number; slots: Slot[]; days: number; fee: number };
 export type Outlet = Point & { id: string; name: string; type: "Mess" | "FitMeals" | "Cafe"; area: string; cuisine: string; rating: number; minutes: number; image: string; hours: string; capacity: number; active: boolean; modes: Mode[]; menu: Dish[]; plans: Plan[] };
 
@@ -37,7 +47,7 @@ export function distance(a: Point, b: Point) {
 }
 
 export function canDeliver(outlet: Outlet, address: Address | null) {
-  return !!address && outlet.modes.includes("Delivery") && distance(CAMPUS, address) <= RADIUS && distance(outlet, address) <= RADIUS;
+  return !!address && outlet.modes.includes("Delivery") && distance(outlet, address) <= RADIUS;
 }
 
 const mealSlots = (group: string): Slot[] => {

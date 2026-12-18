@@ -15,7 +15,8 @@
     "next": "^16.5.3",
     "nodemailer": "^10.6.7",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "sharp": "0.35.6"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.0",

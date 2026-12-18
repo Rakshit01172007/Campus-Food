@@ -19,15 +19,11 @@ const unproject = (x: number, y: number) => ({
 
 export function CampusMap({ outlets, pin, select, open }: { outlets: Outlet[]; pin: Address | null; select?: (point: Point) => void; open?: (id: string) => void }) {
   const [tilesFailed, setTilesFailed] = useState(false);
-  const centerPoint = outlets.length ? {
-    lat: (CAMPUS.lat + outlets.reduce((sum, outlet) => sum + outlet.lat, 0)) / (outlets.length + 1),
-    lng: (CAMPUS.lng + outlets.reduce((sum, outlet) => sum + outlet.lng, 0)) / (outlets.length + 1),
-  } : CAMPUS;
+  const centerPoint = pin ?? outlets[0] ?? CAMPUS;
   const center = project(centerPoint);
   const tileX = Math.floor(center.x / 256), tileY = Math.floor(center.y / 256);
-  const markers = [{ ...CAMPUS, id: CAMPUS.id, label: "Graphic Era", kind: "campus" },
-    ...outlets.map(o => ({ ...o, label: o.name, kind: "outlet" })),
-    ...(pin && distance(CAMPUS, pin) < 4 ? [{ ...pin, id: "pin", label: pin.label, kind: "pin" }] : [])];
+  const markers = [...outlets.map(o => ({ ...o, label: o.name, kind: "outlet" })),
+    ...(pin ? [{ ...pin, id: "pin", label: pin.label, kind: "pin" }] : [])];
   function handleClick(event: MouseEvent<HTMLDivElement>) {
     if (!select) return;
     const b = event.currentTarget.getBoundingClientRect();
@@ -64,7 +60,7 @@ export function LocationPanel({ current, outlets, confirm, close }: { current: A
   const [results, setResults] = useState<Address[]>([]);
   const [showGoogle, setShowGoogle] = useState(false);
   const [saved, setSaved] = useState(() => readSaved<Address[]>("campus03-addresses", []));
-  const points = [DEMO_ADDRESS, HOSTEL_ADDRESS];
+  const points = pin && distance(CAMPUS, pin) <= RADIUS ? [DEMO_ADDRESS, HOSTEL_ADDRESS] : [];
   const choose = (next: Address) => { setPin(next); setManual(next.label); setMessage(""); setResults([]); };
   async function googleLookup(mode: "search" | "reverse") {
     if (searching || (mode === "reverse" && !pin)) return;
@@ -93,24 +89,24 @@ export function LocationPanel({ current, outlets, confirm, close }: { current: A
     }, { timeout: 8000, maximumAge: 0 });
   }
   return <Modal title="Choose delivery location" close={close}>
-    <p className="muted">{CAMPUS.name} · {CAMPUS.area}</p>
+    <p className="muted">Use GPS or search for an address in any city.</p>
     <button className="outline full locate" disabled={pending} onClick={locate}><Zap size={17} />{pending ? "Detecting location…" : "Use current location"}</button>
     {message && <p role="status" className="notice">{message}</p>}
-    <label className="search-box"><Search size={17} /><input aria-label="Address search or label" placeholder="Find a campus pickup point or enter your address" value={manual} onChange={e => setManual(e.target.value)} /></label>
-    {googleEnabled && <div className="form-buttons">
+    <label className="search-box"><Search size={17} /><input aria-label="Address search or label" placeholder="Search an address, campus or city" value={manual} onChange={e => { setManual(e.target.value); setPin(null); setResults([]); }} /></label>
+    <div className="form-buttons">
       <button className="outline" disabled={searching || manual.trim().length < 3} onClick={() => googleLookup("search")}>Search Google addresses</button>
       {pin && <button className="outline" disabled={searching} onClick={() => googleLookup("reverse")}>Look up pin address</button>}
-      {process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY && <button className="outline" aria-expanded={showGoogle} onClick={() => setShowGoogle(!showGoogle)}>{showGoogle ? "Hide Google Map" : "Show Google Map"}</button>}
-    </div>}
+      {googleEnabled && process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY && <button className="outline" aria-expanded={showGoogle} onClick={() => setShowGoogle(!showGoogle)}>{showGoogle ? "Hide Google Map" : "Show Google Map"}</button>}
+    </div>
     {searching && <p role="status">Looking up addresses…</p>}
     {!!results.length && <div className="address-options">{results.map(result => <button className="outline" onClick={() => choose(result)} key={result.label}>{result.label}</button>)}<small>Google Maps address results</small></div>}
     <div className="address-options">{points.map(p => <button key={p.label} className="outline" onClick={() => choose(p)}><MapPin size={15} />{p.label}</button>)}</div>
     {manual && !pin && <p className="muted">Tap the map to attach a pin to your address.</p>}
-    <CampusMap outlets={outlets} pin={pin} select={p => setPin({ ...p, source: "pin", label: manual.trim() || "Dropped map pin" })} />
+    {pin && <CampusMap outlets={outlets.filter(o => distance(o, pin) <= RADIUS)} pin={pin} select={p => setPin({ ...p, source: "pin", label: manual.trim() || "Dropped map pin" })} />}
     {googleEnabled && showGoogle && process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY && <iframe
       title="Google Map of your campus location" width="100%" height="260" loading="lazy" referrerPolicy="strict-origin-when-cross-origin"
       src={`https://www.google.com/maps/embed/v1/place?key=${encodeURIComponent(process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY)}&q=${encodeURIComponent(pin ? pin.lat + "," + pin.lng : CAMPUS.name + ", Dehradun")}&zoom=15`} />}
-    {pin && <p className="small muted">{pin.source === "gps" && pin.accuracy !== undefined ? `GPS accuracy ±${Math.round(pin.accuracy)} m · ` : ""}{distance(CAMPUS, pin) > RADIUS ? "Outside campus delivery area. Pickup and dine-in are available." : "Inside the campus area. Individual outlet limits still apply."}</p>}
+    {pin && <p className="small muted">{pin.source === "gps" && pin.accuracy !== undefined ? `GPS accuracy ±${Math.round(pin.accuracy)} m · ` : ""}Showing places within {RADIUS} km of this location.</p>}
     {saved.length > 0 && <div className="saved-addresses"><strong>Saved locations</strong>{saved.map(p => <div className="row" key={p.label}><button className="text-link" onClick={() => choose(p)}>{p.label}</button><button className="icon" aria-label={"Remove " + p.label} onClick={() => { const remaining = saved.filter(s => s.label !== p.label); setSaved(remaining); saveLocal("campus03-addresses", remaining); }}><X size={15} /></button></div>)}</div>}
     <button className="primary full" disabled={!pin} onClick={() => {
       if (!pin) return;

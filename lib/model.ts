@@ -38,6 +38,7 @@ export type Snapshot = {
   staffSetup?: boolean; accounts?: Omit<Actor, "birthday">[]; audit?: AuditEntry[]; support?: SupportTicket[];
   feedback?: Pick<SupportTicket, "id" | "order" | "message" | "at" | "rating">[];
   paymentReviews?: PaymentReview[]; partnershipRecord?: PartnershipRecord;
+  pendingPayments?: { id: string; outlet: string; total: number; plan: boolean; at: string }[];
 };
 export type Purchase = { outlet: string; items: { id: string; qty: number }[]; planId?: string; mode: Mode; address?: Address; pickupTime?: string; coupon?: string; reward?: string };
 

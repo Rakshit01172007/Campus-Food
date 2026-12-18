@@ -2,15 +2,16 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, MapPin, Minus, Plus, Search, Utensils, X } from "lucide-react";
-import { ASSETS, money } from "../lib/catalog";
+import { ASSETS, menuImageURL, money } from "../lib/catalog";
 import type { Snapshot } from "../lib/model";
 
 export type Send = (action: string, data?: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
 export type Navigate = (route: string) => void;
 
-export function FoodImage({ food, alt, eager = false }: { food?: string; alt: string; eager?: boolean }) {
+export function FoodImage({ food, photo, alt, eager = false }: { food?: string; photo?: string; alt: string; eager?: boolean }) {
   const [broken, setBroken] = useState<string>();
-  const src = food && ASSETS[food];
+  const uploaded = menuImageURL(photo);
+  const src = uploaded && uploaded !== broken ? uploaded : food && ASSETS[food];
   return src && src !== broken
     ? <img className="food-photo" src={src} alt={alt} loading={eager ? "eager" : "lazy"} onError={() => setBroken(src)} />
     : <span className="food-fallback" aria-label="Photo unavailable" role="img"><Utensils size={20} /></span>;
@@ -59,8 +60,15 @@ export function BillRows({ bill }: { bill: { subtotal: number; discount: number;
 }
 
 export async function campusRequest(body?: object) {
+  let form: FormData | undefined;
+  if (body && "photoUpload" in body && body.photoUpload instanceof File && body.photoUpload.size) {
+    form = new FormData();
+    for (const [name, value] of Object.entries(body)) if (value !== undefined) {
+      form.set(name, value instanceof File ? value : String(value));
+    }
+  }
   const res = await fetch("/api/campus", body ? {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(18000),
+    method: "POST", headers: form ? undefined : { "Content-Type": "application/json" }, body: form ?? JSON.stringify(body), signal: AbortSignal.timeout(32000),
   } : { cache: "no-store", signal: AbortSignal.timeout(12000) });
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || "Campus could not complete the request.");

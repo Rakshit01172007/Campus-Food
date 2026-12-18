@@ -2,12 +2,12 @@
 
 import { useRef, useState } from "react";
 import { ArrowLeft, Check, Clock3, IndianRupee, MapPin, PackageCheck, TicketCheck } from "lucide-react";
-import { canDeliver, dateLabel, MEAL_TIMES, money, OFFER, ORDER_STEPS, today, type Address, type Mode, type Outlet, type Plan } from "../lib/catalog";
-import { billFor, type Snapshot } from "../lib/model";
+import { canDeliver, canOrderDish, dateLabel, dishPrice, MEAL_TIMES, money, OFFER, ORDER_STEPS, today, type Address, type Mode, type Outlet, type Plan } from "../lib/catalog";
+import { billFor, type Bill, type Snapshot } from "../lib/model";
 import { BillRows, Empty, Quantity, SectionTitle, type Navigate, type Send } from "./ui";
 import type { Cart, Change } from "./market";
 
-type GatewayPayload = { razorpay_payment_id: string; razorpay_signature: string };
+type GatewayPayload = { razorpay_payment_id: string; razorpay_order_id: string; razorpay_signature: string };
 type Gateway = new (options: {
   key: string; order_id: string; amount: number; currency: string; name: string; description: string;
   handler: (data: GatewayPayload) => void; modal: { ondismiss: () => void };
@@ -41,6 +41,7 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
   const [rewardId, setRewardId] = useState("");
   const [pickupTime, setPickupTime] = useState("As soon as ready");
   const [draftId, setDraftId] = useState<string>();
+  const [serverQuote, setServerQuote] = useState<{ cart: string; bill: Bill }>();
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState("");
   const [roadEstimate, setRoadEstimate] = useState<{ address: Address; label: string }>();
@@ -52,15 +53,23 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
     const item = outlet?.menu.find(d => d.id === l.id);
     return item ? [{ ...item, qty: l.qty }] : [];
   });
-  const subtotal = plan?.price ?? lines.reduce((sum, l) => sum + l.price * l.qty, 0);
+  const subtotal = plan?.price ?? lines.reduce((sum, l) => sum + dishPrice(l) * l.qty, 0);
   const rewards = (state.rewards ?? []).filter(reward => !reward.redeemed && (!reward.outlet || reward.outlet === outlet?.id));
   const reward = !plan ? rewards.find(option => option.id === rewardId && subtotal >= option.minimum) : undefined;
   const rewardDiscount = reward?.offer === "Discount" ? Math.max(0, Math.min(reward.amount, subtotal - 1)) : undefined;
   const bill = billFor(subtotal, mode, coupon && !reward ? OFFER : undefined, !!plan, rewardDiscount);
   if (!outlet || (!plan && !lines.length)) return <main className="page-shell"><Empty title="Your cart is empty" text="Add a dish from any campus outlet to start."><button className="primary" onClick={() => go("directory")}>Browse food</button></Empty></main>;
-  const available = !!state.actor && state.payments !== "Unavailable" && (mode !== "Delivery" || canDeliver(outlet, address));
+  const available = !!state.actor && state.payments !== "Unavailable" && (mode !== "Delivery" || canDeliver(outlet, address)) &&
+    (!!plan || lines.every(l => canOrderDish(l) && l.stock >= l.qty));
+  const checkoutHint = !state.actor ? "Sign in to continue."
+    : state.payments === "Unavailable" ? "Payments are temporarily unavailable. Please try again later."
+    : mode === "Delivery" && !canDeliver(outlet, address) ? "Choose Pickup or Dine-in, or change your delivery address."
+    : !plan && lines.some(l => !canOrderDish(l) || l.stock < l.qty) ? "An item is unavailable in the requested quantity. Update your cart."
+    : "";
   const purchase = { outlet: outlet.id, items: plan ? [] : cart?.items ?? [], planId: plan?.id, mode,
     address: address ?? undefined, pickupTime, coupon: coupon && !reward ? OFFER : undefined, reward: reward?.id };
+  const cartKey = JSON.stringify(purchase);
+  const displayedBill = serverQuote?.cart === cartKey ? serverQuote.bill : bill;
 
   async function estimateRoadTrip() {
     if (!address || !outlet) return;
@@ -77,35 +86,43 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
   }
 
   async function finalize(id: string, payload?: GatewayPayload) {
-    const result = await send("complete", { id, paymentId: payload?.razorpay_payment_id, signature: payload?.razorpay_signature });
+    const result = await send("complete", { id, paymentId: payload?.razorpay_payment_id, orderId: payload?.razorpay_order_id,
+      signature: payload?.razorpay_signature });
+    if (typeof result?.message === "string") setMessage(result.message);
     if (typeof result?.id === "string") done(result.id, !!plan);
-    return !!result;
+    return typeof result?.id === "string";
   }
   async function pay() {
-    if (guard.current || !available) return;
+    if (guard.current || !available && !paidProof) return;
     guard.current = true; setWorking(true); setMessage("");
     let opened = false;
     const release = () => { guard.current = false; setWorking(false); };
     try {
       if (paidProof) { await finalize(paidProof.id, paidProof.payload); return; }
       if (draftId) { if (!await finalize(draftId)) { setDraftId(undefined); dedupe.current = { key: "", payload: "" }; } return; }
-      const payload = JSON.stringify(purchase);
+      const payload = cartKey;
       if (dedupe.current.payload !== payload) dedupe.current = { key: crypto.randomUUID(), payload };
       const result = await send("prepare", { key: dedupe.current.key, purchase });
-      const draft = result?.draft as { id: string; gateway?: string; completed?: string; bill: { total: number } } | undefined;
-      if (!draft) { dedupe.current = { key: "", payload: "" }; return; }
+      const draft = result?.draft as { id: string; gateway?: string; completed?: string; key?: string; payment: Snapshot["payments"]; bill: Bill } | undefined;
+      if (!draft) return;
       if (draft.completed) { done(draft.completed, !!plan); return; }
-      if (!draft.gateway) { setDraftId(draft.id); return; }
+      if (draft.payment === "Simulated") { setDraftId(draft.id); return; }
+      if (!draft.gateway || !draft.key?.startsWith("rzp_test_")) throw new Error("Razorpay Test Checkout could not start.");
+      setServerQuote({ cart: cartKey, bill: draft.bill });
+      if (displayedBill.total !== draft.bill.total) {
+        setMessage("The payable total changed. Review the updated bill before continuing.");
+        return;
+      }
       const Razorpay = await getGateway();
       const checkout = new Razorpay({
-        key: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID!, order_id: draft.gateway, amount: draft.bill.total * 100,
+        key: draft.key, order_id: draft.gateway, amount: Math.round(draft.bill.total * 100),
         currency: "INR", name: "Campus Food", description: outlet?.name ?? "Campus checkout",
         handler: async proof => {
           setPaidProof({ id: draft.id, payload: proof });
           await finalize(draft.id, proof);
           release();
         },
-        modal: { ondismiss: () => { setMessage("Test checkout was closed. You can try again."); release(); } },
+        modal: { ondismiss: () => { setMessage("Checkout was closed. Retry from the cart or check the payment status under My orders."); release(); } },
       });
       checkout.on("payment.failed", () => { setMessage("Test payment failed. Retry or close the payment window."); });
       checkout.open(); opened = true;
@@ -120,7 +137,9 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
       <div className="checkout-content">
         <section className="panel"><h2>{plan ? plan.name : "Your items"}</h2>
           {plan ? <p>{plan.slots.join(" · ")} · {plan.days} service days · {plan.days * plan.slots.length} meals · 30-day validity</p> :
-            lines.map(l => <div className="cart-item" key={l.id}><span className={l.veg ? "veg-mark" : "nonveg-mark"} /><strong>{l.name}</strong><Quantity name={l.name} qty={l.qty} set={qty => { change(outlet.id, l.id, qty); setDraftId(undefined); }} disabled={l.qty >= l.stock} /><span>{money(l.price * l.qty)}</span></div>)}
+            lines.map(l => <div className="cart-item" key={l.id}><span className={l.veg ? "veg-mark" : "nonveg-mark"} /><strong>{l.name}</strong><Quantity name={l.name} qty={l.qty} set={qty => {
+              if (!working && !paidProof) { change(outlet.id, l.id, qty); setDraftId(undefined); }
+            }} disabled={working || !!paidProof || !canOrderDish(l) || l.qty >= l.stock} /><span>{money(dishPrice(l) * l.qty)}</span></div>)}
         </section>
         <section className="panel"><h2>How would you like it?</h2>
           <div className="form-buttons">{outlet.modes.map(m => <button key={m} className={"chip " + (mode === m ? "selected" : "")} aria-pressed={mode === m} onClick={() => { setMode(m); setDraftId(undefined); }}>{m}</button>)}</div>
@@ -144,12 +163,13 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
         </section>}
       </div>
       <aside className="panel receipt">
-        <h2>Bill details</h2><BillRows bill={bill} />
-        {message && <p role="status" className="notice">{message}</p>}
+        <h2>Bill details</h2><BillRows bill={displayedBill} />
+        {message && <p role="status" className="notice checkout-status">{message}</p>}
+        {checkoutHint && !message && !paidProof && <p role="status" className="notice checkout-hint">{checkoutHint}</p>}
         {!state.actor && <button className="outline full" onClick={() => go("profile")}>Sign in to check out</button>}
         {draftId && <p className="notice">Review your total, then confirm the simulated payment.</p>}
-        <div className="pay-bar"><span><strong>{money(bill.total)}</strong><small>{state.payments === "Simulated" ? "Demo total" : "Test total"}</small></span>
-          <button className="pay" onClick={pay} disabled={!available || working}>
+        <div className="pay-bar"><span><strong>{money(displayedBill.total)}</strong><small>{state.payments === "Simulated" ? "Demo total" : "Test total"}</small></span>
+          <button className="pay" onClick={pay} disabled={(!available && !paidProof) || working}>
             {working ? "Please wait…" : paidProof ? "Retry verification" : draftId ? "Confirm demo payment" : "Proceed to pay"}
           </button></div>
       </aside>
@@ -157,7 +177,20 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
   </main>;
 }
 
-export function Orders({ state, id, go }: { state: Snapshot; id?: string; go: Navigate }) {
+function PendingPayments({ state, send, busy, go, plan }: { state: Snapshot; send: Send; busy: boolean; go: Navigate; plan: boolean }) {
+  const pending = state.pendingPayments?.filter(row => row.plan === plan);
+  if (!pending?.length) return null;
+  return <section className="panel"><SectionTitle title="Payments to check" />
+    {pending.map(row => <div className="row ops-row" key={row.id}>
+      <span>{state.outlets.find(outlet => outlet.id === row.outlet)?.name ?? "Campus outlet"} · {money(row.total)} · {dateLabel(row.at)}</span>
+      <button className="outline" disabled={busy} onClick={async () => {
+        const result = await send("paymentStatus", { id: row.id });
+        if (typeof result?.id === "string" && !plan) go("orders/" + result.id);
+      }}>Check payment status</button></div>)}
+  </section>;
+}
+
+export function Orders({ state, id, go, send, busy }: { state: Snapshot; id?: string; go: Navigate; send: Send; busy: boolean }) {
   const orders = [...state.orders].reverse();
   const order = orders.find(o => o.id === id);
   if (id && !order) return <main className="page-shell"><Empty title="Order unavailable" text="This order isn’t available in your demo account."><button className="outline" onClick={() => go("orders")}>My orders</button></Empty></main>;
@@ -176,6 +209,7 @@ export function Orders({ state, id, go }: { state: Snapshot; id?: string; go: Na
     </main>;
   }
   return <main className="page-shell narrow"><header className="page-title"><h1>My orders</h1><p>Receipts and tracking for your food orders.</p></header>
+    <PendingPayments state={state} send={send} busy={busy} go={go} plan={false} />
     {!orders.length && <Empty title="No food orders yet"><button className="primary" onClick={() => go("directory")}>Find food</button></Empty>}
     {orders.map(o => <button className="panel order-card" key={o.id} onClick={() => go("orders/" + o.id)}><PackageCheck size={22} /><span><strong>{state.outlets.find(outlet => outlet.id === o.outlet)?.name ?? "Campus outlet"}</strong><small>{o.mode} · {ORDER_STEPS[o.mode][o.step]} · {dateLabel(o.at)}</small></span><strong>{money(o.bill.total)}</strong></button>)}
   </main>;
@@ -184,6 +218,7 @@ export function Orders({ state, id, go }: { state: Snapshot; id?: string; go: Na
 export function Memberships({ state, go, send, busy }: { state: Snapshot; go: Navigate; send: Send; busy: boolean }) {
   const [chosen, setChosen] = useState<Record<string, string>>({});
   return <main className="page-shell narrow"><header className="page-title"><h1>My memberships</h1><p>Meal balances, validity and redemption history.</p></header>
+    <PendingPayments state={state} send={send} busy={busy} go={go} plan />
     {!state.memberships.length && <Empty title="No memberships yet"><button className="primary" onClick={() => go("plans")}>Compare meal plans</button></Empty>}
     {[...state.memberships].reverse().map(m => {
       const outlet = state.outlets.find(o => o.id === m.outlet);
@@ -194,7 +229,8 @@ export function Memberships({ state, go, send, busy }: { state: Snapshot; go: Na
         <div className="member-balance"><strong>{m.remaining}</strong><span>of {m.total} meals left</span></div>
         <progress max={m.total} value={m.remaining} aria-label="Remaining meals" />
         <p>{m.mode} · {dateLabel(m.start)} – {dateLabel(m.expiry)} · {money(m.paid)} paid</p>
-        <p className="small muted">Payment {m.reference} · {m.slots.join(", ")}</p>
+        <details className="ops-row"><summary>Payment receipt</summary><p>{m.reference} · {m.slots.join(", ")}</p>
+          <p>{money(m.paid)} paid · {dateLabel(m.at)}</p><button className="outline" onClick={() => window.print()}>Print receipt</button></details>
         {usable && <div className="form-buttons"><label className="field">Meal to redeem<select value={slot} onChange={e => setChosen({ ...chosen, [m.id]: e.target.value })}>{m.slots.map(s => <option key={s}>{s}</option>)}</select></label>
           <button className="primary" disabled={busy || issued?.used || m.remaining === 0} onClick={() => send("redeem", { id: m.id, slot })}>{issued?.used ? "Already redeemed" : "Generate meal PIN"}</button></div>}
         {usable && <p className="small muted">{MEAL_TIMES[slot as keyof typeof MEAL_TIMES]} IST</p>}
