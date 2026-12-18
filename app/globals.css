@@ -323,3 +323,55 @@ svg { flex-shrink: 0; vertical-align: middle; }
   .campaign-offer { bottom: 4px; }
   .campaign-offer svg { display: none; }
 }
+
+.auth-screen {
+  min-height: 100svh;
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(420px, 1fr);
+  align-items: stretch;
+  padding: clamp(14px, 2vw, 28px);
+  background: #fbf7f0;
+}
+.auth-cover {
+  min-height: 570px;
+  border-radius: 24px;
+  display: flex;
+  align-items: end;
+  overflow: hidden;
+  background: linear-gradient(180deg, #24140a0a 36%, #251307e8 100%),
+    #553321 url("/food/thali.webp") center / cover no-repeat;
+}
+.auth-cover-copy { padding: clamp(28px, 5vw, 78px); color: #fff9ec; }
+.auth-cover-copy span { display: flex; gap: 8px; align-items: center; font-size: .85rem; font-weight: 650; }
+.auth-cover-copy p {
+  margin: 14px 0 0;
+  font: 680 clamp(2.75rem, 5vw, 5.2rem)/.98 Georgia, serif;
+  letter-spacing: -.05em;
+}
+.auth-card { width: min(100%, 480px); margin: auto; padding: clamp(24px, 4vw, 54px) clamp(22px, 4vw, 56px); }
+.auth-brand { display: inline-flex; align-items: center; gap: 10px; width: fit-content; margin-bottom: 30px; }
+.auth-brand strong { font-size: 1.35rem; letter-spacing: -.04em; }
+.auth-switch { display: grid; grid-template-columns: 1fr 1fr; padding: 4px; border-radius: 13px; background: #eee7de; gap: 4px; margin-bottom: 24px; }
+.auth-switch button { min-height: 40px; color: #60544b; font-weight: 700; border-radius: 10px; }
+.auth-switch button[aria-pressed="true"] { background: #fff; color: #8e2c13; box-shadow: 0 1px 4px #35221120; }
+.auth-heading h1 { margin: 0 0 7px; font-family: Georgia, serif; font-size: clamp(2rem, 3vw, 2.7rem); letter-spacing: -.05em; line-height: 1.05; }
+.auth-heading p { margin: 0 0 22px; color: #65564d; overflow-wrap: anywhere; }
+.auth-form { display: grid; gap: 14px; }
+.auth-form .field { gap: 7px; }
+.auth-form .field input { min-height: 46px; padding: 10px 13px; border-radius: 10px; }
+.auth-form .field small { color: #65564d; font-weight: 400; }
+.auth-forgot { justify-self: end; }
+.auth-submit { justify-content: space-between; min-height: 48px; margin-top: 4px; padding-inline: 15px; }
+.auth-form .auth-code { font-size: 1.35rem; letter-spacing: .35em; font-variant-numeric: tabular-nums; }
+.auth-code-tools { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 18px; }
+.auth-back { margin-top: 18px; }
+.auth-feedback { margin: 0 0 16px; padding: 10px 12px; background: #ebf4ec; border-radius: 8px; color: #28513b; font-size: .9rem; }
+.auth-feedback.error { background: #ffede7; color: #872f14; }
+@media (max-width: 760px) {
+  .auth-screen { display: flex; flex-direction: column; padding: 12px; }
+  .auth-cover { min-height: 0; height: clamp(145px, 25svh, 205px); border-radius: 17px; background-position: center 52%; }
+  .auth-cover-copy { padding: 18px 22px; }
+  .auth-cover-copy p { font-size: 2.2rem; margin-top: 7px; }
+  .auth-card { margin: 0 auto; padding: 24px 14px 30px; }
+  .auth-brand { margin-bottom: 20px; }
+}

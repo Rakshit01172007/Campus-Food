@@ -28,39 +28,14 @@ function Select({ name, label, choices }: { name: string; label: string; choices
   return <label className="field"><span>{label}</span><select name={name} required>{choices.map(c => <option key={c}>{c}</option>)}</select></label>;
 }
 
-export function Profile({ state, send, go, busy, accountLink }: Props & { accountLink?: string }) {
+export function Profile({ state, send, go, busy }: Props) {
   const actor = state.actor;
-  const [accountForm, setAccountForm] = useState("Sign in");
   const [birthdayConsent, setBirthdayConsent] = useState(!!actor?.birthday);
-  const [linkAction, linkQuery] = (accountLink || "").split("?");
-  const tokenHash = new URLSearchParams(linkQuery).get("token_hash");
-  const showLink = !state.demo && (linkAction === "verify" || linkAction === "reset");
   async function enter(id: string, route: string) {
     if (await send("scenario", { id })) go(route);
   }
   return <main className="page-shell narrow"><header className="page-title"><h1>{actor ? "Your account" : "Welcome to Campus"}</h1>
     {state.demo && <p>Competition demo accounts · use fictional details.</p>}</header>
-    {showLink && <section className="panel"><h2>{linkAction === "reset" ? "Choose a new password" : "Verify your email"}</h2>
-      <Form busy={busy} label={linkAction === "reset" ? "Update password" : "Verify email"} action={async data => {
-        if (await send(linkAction === "reset" ? "authReset" : "authVerify", { ...data, tokenHash })) go("profile");
-      }}>
-        {linkAction === "reset" && <label className="field">New password<input name="password" required type="password" autoComplete="new-password" minLength={10} maxLength={72} /></label>}
-      </Form></section>}
-    {!state.demo && !actor && !showLink && <section className="panel">
-      {!state.authReady ? <p>Campus sign-in needs the Supabase project URL and publishable key.</p> : <>
-        <div className="form-buttons">{["Sign in", "Register", "Forgot password", "Resend verification"].map(label =>
-          <button key={label} className="outline" aria-pressed={accountForm === label} onClick={() => setAccountForm(label)}>{label}</button>)}</div>
-        <Form key={accountForm} busy={busy} label={accountForm} action={async data => {
-          const action = accountForm === "Register" ? "authSignup" : accountForm === "Forgot password" ? "authForgot" : accountForm === "Resend verification" ? "authResend" : "authLogin";
-          await send(action, data);
-        }}>
-          {accountForm === "Register" && <Field name="name" label="Full name" />}
-          <label className="field">Email<input name="email" type="email" required autoComplete="username" maxLength={254} /></label>
-          {["Register", "Sign in"].includes(accountForm) && <label className="field">Password<input name="password" type="password" required autoComplete={accountForm === "Register" ? "new-password" : "current-password"} minLength={accountForm === "Register" ? 10 : undefined} maxLength={72} /></label>}
-        </Form>
-        <p className="small muted">Outlet partners register here and request partner access after signing in.</p>
-      </>}
-    </section>}
     {actor && <section className="panel"><div className="row"><div><h2>{actor.name}</h2><p>{actor.role === "student" && actor.verified ? "Verified campus student" : actor.role}</p>
       {actor.email && <p>{actor.email}</p>}<small>{actor.course}</small></div>
       <button className="outline" disabled={busy} onClick={() => send("signOut")}><LogOut size={16} /> Sign out</button></div>

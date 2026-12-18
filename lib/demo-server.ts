@@ -261,7 +261,7 @@ export function revokeSession(db: Db, token?: string, userId?: string) {
   }
 }
 
-export function startAccountSession(db: Db, user: SupabaseUser, expiresIn: number, oldToken?: string) {
+export function registeredAccount(db: Db, user: SupabaseUser) {
   const work = registeredWorkspace(db);
   const adminIds = (process.env.CAMPUS_ADMIN_USER_IDS || "").split(",").map(id => id.trim()).filter(Boolean);
   let actor = work.users.find(row => row.id === user.id);
@@ -274,11 +274,7 @@ export function startAccountSession(db: Db, user: SupabaseUser, expiresIn: numbe
   actor.email = user.email;
   if (adminIds.includes(user.id)) actor.role = "admin";
   else if (actor.role === "admin") actor.role = "student";
-  revokeSession(db, oldToken);
-  const token = randomBytes(32).toString("base64url");
-  const maxAge = Number.isFinite(expiresIn) ? Math.max(1, Math.min(expiresIn, 3600)) : 3600;
-  db.sessions[sessionKey(token)] = { workspace: "registered", actor: user.id, until: Date.now() + maxAge * 1000 };
-  return { work, actor, token, maxAge };
+  return { work, actor };
 }
 
 function paymentMode(): Snapshot["payments"] {
@@ -412,12 +408,12 @@ const riders = [
   { name: "Arun · simulated", lat: 30.2661, lng: 77.9993 },
 ];
 
-export async function act(ctx: NonNullable<ReturnType<typeof getSession>>, body: Record<string, unknown>) {
+export async function act(ctx: { work: Workspace; actor: Actor | null; session?: Db["sessions"][string] }, body: Record<string, unknown>) {
   const { work, actor, session } = ctx;
   const type = string(body.action);
-  if (type === "signOut") { session.actor = null; return {}; }
+  if (type === "signOut" && session) { session.actor = null; return {}; }
   if (type === "scenario") {
-    requireThat(demoMode(), "Demo access is disabled.", 403);
+    requireThat(demoMode() && session, "Demo access is disabled.", 403);
     const id = string(body.id);
     requireThat(work.users.some(u => u.id === id), "Unknown demo scenario.");
     session.actor = id;

@@ -8,6 +8,8 @@ import { LocationPanel } from "./location";
 import { HomeMarket, OutletPage, Plans, Polls, type Cart } from "./market";
 import { Checkout, Memberships, Orders } from "./checkout";
 import { Admin, Partner, Profile, Program } from "./portals";
+import { AuthScreen } from "./auth-screen";
+import Loading from "./loading";
 import { Empty, Modal, SearchBox, campusRequest, readSaved, saveLocal, type Send } from "./ui";
 
 const initial: Snapshot = { actor: null, outlets: CATALOG, orders: [], memberships: [], polls: [], redemptions: [],
@@ -22,6 +24,7 @@ export default function Page() {
   const [route, setRoute] = useState("home");
   const [query, setQuery] = useState("");
   const [state, setState] = useState(initial);
+  const [loaded, setLoaded] = useState(false);
   const [address, setAddress] = useState<Address | null>(null);
   const [cart, setCart] = useState<Cart | null>(null);
   const [planChoice, setPlanChoice] = useState<{ outlet: string; id: string } | null>(null);
@@ -32,6 +35,7 @@ export default function Page() {
   const [busy, setBusy] = useState(false);
   const boot = useRef<ReturnType<typeof campusRequest> | null>(null);
   const actionLock = useRef(false);
+  const revision = useRef(0);
 
   useEffect(() => {
     function fromHash() { setRoute(location.hash.slice(1) || "home"); }
@@ -41,15 +45,19 @@ export default function Page() {
     setCart(readSaved("campus03-cart", null));
     setPlanChoice(readSaved("campus03-plan", null));
     boot.current ??= campusRequest();
-    void boot.current.then(data => setState(data.state), err => setLoadError(err.message));
+    void boot.current.then(data => { setState(data.state); setLoaded(true); }, err => setLoadError(err.message));
     const refresh = () => {
-      if (document.visibilityState === "visible" && !actionLock.current) void campusRequest().then(r => setState(r.state)).catch(() => undefined);
+      if (document.visibilityState !== "visible" || actionLock.current) return;
+      const requestedAt = revision.current;
+      void campusRequest().then(r => {
+        if (requestedAt === revision.current && !actionLock.current) setState(r.state);
+      }).catch(() => undefined);
     };
     document.addEventListener("visibilitychange", refresh);
     const syncTimer = window.setInterval(refresh, 15000);
     return () => { window.removeEventListener("hashchange", fromHash); document.removeEventListener("visibilitychange", refresh); window.clearInterval(syncTimer); };
   }, []);
-  useEffect(() => { if (notice) { const timer = window.setTimeout(() => setNotice(null), 6500); return () => clearTimeout(timer); } }, [notice]);
+  useEffect(() => { if (notice && state.actor) { const timer = window.setTimeout(() => setNotice(null), 6500); return () => clearTimeout(timer); } }, [notice, state.actor]);
 
   function go(next: string) {
     const hash = next === "home" ? "" : "#" + next;
@@ -79,11 +87,13 @@ export default function Page() {
   }
   const send: Send = async (action, data = {}) => {
     if (actionLock.current) return null;
+    revision.current++;
     actionLock.current = true; setBusy(true); setNotice(null);
     try {
       if (boot.current) await boot.current;
       const result = await campusRequest({ action, ...data });
       setState(result.state);
+      if (action === "signOut" && !result.state.actor) go("home");
       if (typeof result.message === "string") setNotice({ text: result.message });
       else if (action === "verifyPin") setNotice({ text: "Meal PIN verified. One entitlement was deducted." });
       else if (!["prepare", "complete", "scenario", "signOut", "redeem"].includes(action)) setNotice({ text: "Changes saved." });
@@ -113,6 +123,21 @@ export default function Page() {
   const search = (value: string) => { setQuery(value); if (!searching) go("directory"); };
   const mobileLinks = [["home", "Food", Home], ["fitmeals", "FitMeals", Dumbbell], ["memberships", "Plans", TicketCheck], ["orders", "Orders", PackageCheck], ["profile", "Profile", UserRound]] as const;
 
+  if (!loaded) return loadError ? <main className="page-shell narrow">
+    <p className="notice" role="alert">{loadError}</p>
+    <button className="outline" onClick={() => {
+      setLoadError("");
+      boot.current = campusRequest();
+      void boot.current.then(r => { setState(r.state); setLoaded(true); }, e => setLoadError(e.message));
+    }}>Retry</button>
+  </main> : <Loading />;
+
+  const [accountAction, parameters] = (view === "profile" ? id ?? "" : "").split("?");
+  const resetToken = accountAction === "reset" && !state.demo ? new URLSearchParams(parameters).get("token_hash") ?? "" : null;
+  if ((!state.actor && !state.demo) || resetToken !== null) return <AuthScreen ready={!!state.authReady}
+    resetToken={resetToken} busy={busy} send={send} goHome={() => go("home")} finishReset={() => go("home")}
+    notice={notice} clearNotice={() => setNotice(null)} />;
+
   return <>
     <header className="site-header"><div className="header-inner">
       <a className="wordmark" href="#home" aria-label="Campus Food home" onClick={() => setQuery("")}><span className="mark"><Utensils size={19} /></span><strong>campus<span>food</span><i>.</i></strong></a>
@@ -124,9 +149,6 @@ export default function Page() {
     <nav className="service-strip" aria-label="Food services"><div>{links.map(([key, label, Icon]) => <a key={key} className={shownRoute === key ? "active" : ""}
       href={"#" + key} onClick={() => setQuery("")}><Icon size={17} />{label}</a>)}</div></nav></header>
     <div className="mobile-search"><SearchBox value={query} set={search} placeholder="Search dishes or outlets" /></div>
-    {loadError && <div className="top-notice notice" role="alert">{loadError} <button className="text-link" onClick={() => {
-      boot.current = campusRequest(); void boot.current.then(r => { setState(r.state); setLoadError(""); }, e => setLoadError(e.message));
-    }}>Retry</button></div>}
     {searching && <HomeMarket key={view} outlets={state.outlets.filter(o => o.active)} address={address} go={go} query={query} setQuery={setQuery} variant={view} />}
     {view === "outlet" && (outlet ? <OutletPage key={outlet.id} outlet={outlet} state={state} address={address} cart={cart} change={change} go={go} send={send} buy={buy} busy={busy} /> :
       <main className="page-shell"><Empty title="Outlet unavailable"><a className="outline" href="#directory">Browse food outlets</a></Empty></main>)}
@@ -138,7 +160,7 @@ export default function Page() {
     {view === "program" && <Program {...props} apply={id === "apply"} />}
     {view === "admin" && <Admin {...props} />}
     {view === "partner" && <Partner key={state.actor?.id} {...props} />}
-    {view === "profile" && <Profile key={id || state.actor?.id} {...props} accountLink={id} />}
+    {view === "profile" && <Profile key={state.actor?.id} {...props} />}
     {view === "offers" && <main className="page-shell narrow"><header className="page-title"><h1>Campus offers</h1></header>
       <section className="panel"><h2>Save ₹30 on food orders</h2><p>Apply CAMPUS30 at checkout when your food subtotal reaches ₹149.</p><button className="primary" onClick={() => go("directory")}>Browse participating outlets <ArrowRight size={16} /></button></section>
     </main>}

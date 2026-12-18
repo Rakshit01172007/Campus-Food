@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { act, getSession, initSession, Problem, revokeSession, snapshot, startAccountSession, transact } from "../../../lib/demo-server";
-import { accountAction, AuthError, demoMode } from "../../../lib/supabase-auth";
+import { act, getSession, initSession, Problem, registeredAccount, revokeSession, snapshot, transact } from "../../../lib/demo-server";
+import { accountAction, AuthError, demoMode, endProviderSession, sessionUser } from "../../../lib/supabase-auth";
 
 export const runtime = "nodejs";
 const cookie = "campus_demo_session";
+const providerCookie = "campus_auth_session";
 
 function reply(data: object, status = 200) {
   return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
@@ -17,21 +18,33 @@ function failure(error: unknown) {
 
 const accountActions = new Set(["authLogin", "authSignup", "authForgot", "authResend", "authVerify", "authReset"]);
 
-function setSession(response: NextResponse, request: NextRequest, token: string, maxAge: number) {
-  response.cookies.set(cookie, token, {
+function setSession(response: NextResponse, request: NextRequest, token: string, maxAge: number, name = cookie) {
+  response.cookies.set(name, token, {
     httpOnly: true, sameSite: "strict", secure: request.nextUrl.protocol === "https:" || process.env.NODE_ENV === "production",
     path: "/", maxAge,
   });
   return response;
 }
 
+function clearSession(response: NextResponse, request: NextRequest) {
+  setSession(response, request, "", 0, providerCookie);
+  return setSession(response, request, "", 0);
+}
+
 export async function GET(request: NextRequest) {
   try {
+    const providerToken = demoMode() ? undefined : request.cookies.get(providerCookie)?.value;
+    const user = providerToken ? await sessionUser(providerToken) : null;
     const data = await transact(db => {
-      const ctx = initSession(db, request.cookies.get(cookie)?.value);
-      return { token: ctx.token, state: snapshot(ctx.work, ctx.actor) };
+      if (user) {
+        const ctx = registeredAccount(db, user);
+        return { state: snapshot(ctx.work, ctx.actor), token: undefined };
+      }
+      const ctx = initSession(db, providerToken ? undefined : request.cookies.get(cookie)?.value);
+      return { state: snapshot(ctx.work, ctx.actor), token: ctx.token };
     });
     const response = reply({ state: data.state });
+    if (providerToken && !user) return clearSession(response, request);
     return demoMode() && data.token ? setSession(response, request, data.token, 604800) : response;
   } catch (error) { return failure(error); }
 }
@@ -52,37 +65,43 @@ export async function POST(request: NextRequest) {
     try { body = JSON.parse(raw); } catch { return reply({ message: "Invalid request." }, 400); }
     if (!body || typeof body !== "object" || Array.isArray(body)) return reply({ message: "Invalid request." }, 400);
     const token = request.cookies.get(cookie)?.value;
+    const providerToken = demoMode() ? undefined : request.cookies.get(providerCookie)?.value;
     if (accountActions.has(body.action)) {
       if (demoMode()) return reply({ message: "Disable demo mode to use registered accounts." }, 409);
       const result = await accountAction(body.action, body);
       if (result.session) {
         const data = await transact(db => {
-          const ctx = startAccountSession(db, result.session.user, result.session.expires_in, token);
-          return { ...ctx, state: snapshot(ctx.work, ctx.actor) };
+          const ctx = registeredAccount(db, result.session.user);
+          revokeSession(db, token);
+          return snapshot(ctx.work, ctx.actor);
         });
-        return setSession(reply({ state: data.state, message: result.message }), request, data.token, data.maxAge);
+        const response = setSession(reply({ state: data, message: result.message }), request, "", 0);
+        return setSession(response, request, result.session.access_token, result.session.expires_in, providerCookie);
       }
       const state = await transact(db => {
         if (result.revoke) revokeSession(db, token, result.revoke);
         const ctx = initSession(db, result.revoke ? undefined : token);
         return snapshot(ctx.work, ctx.actor);
       });
-      const response = reply({ state, message: result.message });
-      return result.revoke ? setSession(response, request, "", 0) : response;
+      const response = reply({ state, message: result.message, resendAfter: result.resendAfter });
+      return result.revoke ? clearSession(response, request) : response;
     }
     if (body.action === "signOut" && !demoMode()) {
+      if (providerToken) await endProviderSession(providerToken);
       const state = await transact(db => {
         revokeSession(db, token);
         const ctx = initSession(db);
         return snapshot(ctx.work, null);
       });
-      return setSession(reply({ state }), request, "", 0);
+      return clearSession(reply({ state }), request);
     }
+    const user = providerToken ? await sessionUser(providerToken) : null;
     return await transact(async db => {
-      const ctx = getSession(db, token);
+      const ctx = user ? registeredAccount(db, user) :
+        providerToken ? null : getSession(db, token);
       if (!ctx) return reply({ message: "Your session expired. Sign in again to continue." }, 401);
       const result = await act(ctx, body);
-      const next = getSession(db, token)!;
+      const next = user ? registeredAccount(db, user) : getSession(db, token)!;
       return reply({ ...result, state: snapshot(next.work, next.actor) });
     });
   } catch (error) { return failure(error); }
