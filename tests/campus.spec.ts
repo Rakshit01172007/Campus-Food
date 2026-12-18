@@ -182,6 +182,7 @@ test("university cafe order, HM approval, limited intern access and claims", asy
   const screenshots = process.env.CAMPUS_SCREENSHOT_DIR;
   if (screenshots) await page.screenshot({ path: join(screenshots, "admin-application-review-390.png") });
   await page.getByRole("button", { name: "Approve internship" }).click();
+  await page.getByRole("button", { name: "Confirm change" }).click();
   await expect(page.getByRole("button", { name: "Record enrollment" })).toBeVisible();
   const internState = await scenario(request, "student");
   expect(internState.state.actor?.role).toBe("intern");
@@ -197,6 +198,7 @@ test("university cafe order, HM approval, limited intern access and claims", asy
   if (screenshots) await page.screenshot({ path: join(screenshots, "intern-dashboard-390.png") });
   await expect(page.getByText("₹5,000 monthly stipend")).toBeVisible();
   await page.getByRole("button", { name: "Mark complete" }).first().click();
+  await page.getByRole("button", { name: "Open expense reimbursements" }).click();
   await page.getByLabel("Expense description").fill("Training apron");
   await page.getByLabel("Amount ₹").fill("150");
   await page.getByRole("button", { name: "Submit claim" }).click();
@@ -282,4 +284,38 @@ test("responsive screenshots and horizontal overflow", async ({ page }) => {
   expect(breakfastPollChoices).not.toContain("Soya Rice Bowl");
   if (screenshots) await page.screenshot({ path: join(screenshots, "fitclub-voting-390.png"), fullPage: false });
   expect(CATALOG.map(o => o.menu.length)).toEqual([23, 21, 14, 13, 12]);
+});
+
+test("each outlet changes only its own catalog and admins can suspend permitted accounts", async ({ request }) => {
+  await request.get("/api/campus");
+  for (const outlet of CATALOG) {
+    const other = CATALOG.find(row => row.id !== outlet.id)!;
+    await scenario(request, "owner:" + outlet.id);
+    const own = await action(request, "outletHours", { outlet: outlet.id, hours: "9:00 am to 5:00 pm" });
+    expect(own.state.actor?.outletId).toBe(outlet.id);
+    expect(own.state.outlets.find(row => row.id === outlet.id)?.hours).toBe("9:00 am to 5:00 pm");
+    await action(request, "outletHours", { outlet: other.id, hours: "9:00 am to 5:00 pm" }, 403);
+    await action(request, "accountStatus", { id: "student", suspended: true, confirmed: true }, 403);
+    if (outlet.type === "Cafe") await action(request, "plan", { outlet: outlet.id, name: "Incorrect plan" }, 403);
+  }
+  const student = await scenario(request, "student");
+  expect(student.state.outlets.every(row => row.hours === "9:00 am to 5:00 pm")).toBe(true);
+  expect(student.state.audit).toEqual([]);
+  await action(request, "supportSubmit", { subject: "Help with the menu", message: "Could you clarify pickup hours?" });
+  const admin = await scenario(request, "admin");
+  expect(admin.state.audit?.filter(row => row.action === "outletHours")).toHaveLength(CATALOG.length);
+  const ticket = admin.state.support?.[0];
+  expect(ticket?.subject).toBe("Help with the menu");
+  await action(request, "supportReview", { id: ticket!.id, status: "Resolved" }, 409);
+  await action(request, "supportReview", { id: ticket!.id, status: "Resolved", reply: "Pickup follows the published opening hours.", confirmed: true });
+  await action(request, "accountAccess", { id: "student", role: "admin", confirmed: true }, 403);
+  await action(request, "accountStatus", { id: "student", suspended: true }, 409);
+  await action(request, "accountStatus", { id: "student", suspended: true, confirmed: true });
+  await action(request, "accountStatus", { id: "student", suspended: false, confirmed: true });
+  const answered = await scenario(request, "student");
+  expect(answered.state.support?.[0]).toMatchObject({ status: "Resolved", reply: "Pickup follows the published opening hours." });
+  const intern = await scenario(request, "intern");
+  expect(intern.state.expenses).toEqual([]);
+  expect(intern.state.accounts).toEqual([]);
+  await action(request, "outletHours", { outlet: "campus-culinary-cafe", hours: "9:00 am to 5:00 pm" }, 403);
 });

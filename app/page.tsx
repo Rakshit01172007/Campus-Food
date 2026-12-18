@@ -10,6 +10,7 @@ import { Checkout, Memberships, Orders } from "./checkout";
 import { Admin, Partner, Profile, Program } from "./portals";
 import { AuthScreen } from "./auth-screen";
 import Loading from "./loading";
+import { StaffTopbar } from "./ops-dashboard";
 import { Empty, Modal, SearchBox, campusRequest, readSaved, saveLocal, type Send } from "./ui";
 
 const initial: Snapshot = { actor: null, outlets: CATALOG, orders: [], memberships: [], polls: [], redemptions: [],
@@ -110,6 +111,11 @@ export default function Page() {
     setNotice({ text: isPlan ? "Membership activated." : "Your order has been placed." });
   }
   const [view, id] = route.split("/");
+  const dashboard = (actor: Snapshot["actor"]) => {
+    if (actor?.role === "admin") return "admin";
+    if (actor?.role === "owner" || actor?.role === "intern") return "partner";
+    return "home";
+  };
   const outlet = state.outlets.find(o => o.id === id && o.active);
   const selected = state.outlets.find(o => o.id === (planChoice?.outlet ?? cart?.outlet));
   const plan = selected?.plans.find(p => p.id === planChoice?.id);
@@ -134,10 +140,38 @@ export default function Page() {
 
   const [accountAction, parameters] = (view === "profile" ? id ?? "" : "").split("?");
   const resetToken = accountAction === "reset" && !state.demo ? new URLSearchParams(parameters).get("token_hash") ?? "" : null;
+  const message = notice && <div role={notice.error ? "alert" : "status"} className={"toast " + (notice.error ? "error" : "")}>{notice.text}
+    <button className="icon" aria-label="Dismiss message" onClick={() => setNotice(null)}><X size={16} /></button></div>;
+  if (state.staffSetup && resetToken === null) return <>
+    <StaffTopbar busy={busy} signOut={() => void send("signOut")} />
+    <main className="page-shell narrow"><section className="panel portal-auth">
+      <h1>Set up your staff account</h1><p>Replace your temporary password before opening the dashboard.</p>
+      <form className="app-form" onSubmit={async event => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const data = new FormData(form);
+        if (data.get("password") !== data.get("repeat")) {
+          setNotice({ error: true, text: "The passwords must match." });
+          return;
+        }
+        if (await send("authRotate", { password: data.get("password") })) form.reset();
+      }}>
+        <label className="field">New password<input name="password" required minLength={20} maxLength={72} type="password" autoComplete="new-password" /></label>
+        <label className="field">Confirm password<input name="repeat" required minLength={20} maxLength={72} type="password" autoComplete="new-password" /></label>
+        <button className="primary" disabled={busy}>Set password</button>
+      </form>
+    </section></main>{message}
+  </>;
   if ((!state.actor && !state.demo) || resetToken !== null) return <AuthScreen ready={!!state.authReady}
-    resetToken={resetToken} busy={busy} send={send} goHome={() => go("home")} finishReset={() => go("home")}
+    resetToken={resetToken} busy={busy} send={send} goHome={next => go(dashboard(next.actor))} finishReset={() => go("home")}
     notice={notice} clearNotice={() => setNotice(null)} />;
 
+  const staffRoute = dashboard(state.actor);
+  if (!state.demo && staffRoute !== "home") return <>
+    <StaffTopbar busy={busy} signOut={() => void send("signOut")} />
+    {view === "profile" ? <Profile key={state.actor?.id} {...props} /> : staffRoute === "admin" ? <Admin {...props} /> : <Partner {...props} />}
+    {message}
+  </>;
   return <>
     <header className="site-header"><div className="header-inner">
       <a className="wordmark" href="#home" aria-label="Campus Food home" onClick={() => setQuery("")}><span className="mark"><Utensils size={19} /></span><strong>campus<span>food</span><i>.</i></strong></a>
@@ -172,6 +206,6 @@ export default function Page() {
     {locationOpen && <LocationPanel current={address} outlets={state.outlets.filter(o => o.active)} confirm={setLocation} close={() => setLocationOpen(false)} />}
     {pendingCart && <Modal title="Start a new cart?" close={() => setPendingCart(null)}><p>Your cart contains food from {foodOutlet?.name ?? "another outlet"}.</p><div className="form-buttons">
       <button className="outline" onClick={() => setPendingCart(null)}>Keep current cart</button><button className="primary" onClick={() => { setFoodCart(pendingCart); setPendingCart(null); }}>Replace cart</button></div></Modal>}
-    {notice && <div role={notice.error ? "alert" : "status"} className={"toast " + (notice.error ? "error" : "")}>{notice.text}<button className="icon" aria-label="Dismiss message" onClick={() => setNotice(null)}><X size={16} /></button></div>}
+    {message}
   </>;
 }

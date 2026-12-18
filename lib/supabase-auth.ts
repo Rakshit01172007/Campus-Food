@@ -5,6 +5,8 @@ export type SupabaseUser = {
   email?: string;
   email_confirmed_at?: string;
   user_metadata?: Record<string, unknown>;
+  app_metadata?: Record<string, unknown>;
+  created_at?: string;
 };
 
 export class AuthError extends Error {
@@ -80,6 +82,24 @@ export async function sessionUser(token: string) {
   }
 }
 
+export async function loadVerifiedUsers() {
+  const key = process.env.SUPABASE_SECRET_KEY;
+  if (!key || !authConfigured()) throw new AuthError("The account directory is unavailable.", 503);
+  const host = new URL(process.env.NEXT_PUBLIC_SUPABASE_URL!);
+  if (host.protocol !== "https:" || !host.hostname.endsWith(".supabase.co")) throw new AuthError("The account directory is unavailable.", 503);
+  const verified: SupabaseUser[] = [];
+  for (let page = 1; page <= 25; page++) {
+    const response = await fetch(new URL("/auth/v1/admin/users?page=" + page + "&per_page=100", host), {
+      headers: { apikey: key }, cache: "no-store", signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new AuthError("Could not read the account directory.", 503);
+    const { users } = await response.json() as { users: SupabaseUser[] };
+    verified.push(...users.filter(user => user.email_confirmed_at));
+    if (users.length < 100) return verified;
+  }
+  throw new AuthError("The directory is too large to refresh in one request.", 503);
+}
+
 export async function endProviderSession(token: string, scope: "local" | "global" = "local") {
   try {
     await authRequest("logout?scope=" + scope, undefined, "Sign out failed. Try again.", token);
@@ -87,6 +107,14 @@ export async function endProviderSession(token: string, scope: "local" | "global
     if (error instanceof AuthError && ["session_not_found", "user_not_found", "bad_jwt"].includes(error.code ?? "")) return;
     throw error;
   }
+}
+
+export async function rotateStaffPassword(token: string, value: unknown) {
+  const password = typeof value === "string" ? value : "";
+  if (password.length < 20) throw new AuthError("Use at least 20 characters for your staff password.");
+  validateNewPassword(password);
+  await authRequest("user", { password }, "Choose a new password that differs from your temporary password.", token, "PUT");
+  await endProviderSession(token, "global");
 }
 
 export async function accountAction(action: string, body: Record<string, unknown>) {

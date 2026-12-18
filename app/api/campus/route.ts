@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { act, getSession, initSession, Problem, registeredAccount, revokeSession, snapshot, transact } from "../../../lib/demo-server";
-import { accountAction, AuthError, demoMode, endProviderSession, sessionUser } from "../../../lib/supabase-auth";
+import { accountSnapshot, act, finishStaffSetup, getSession, initSession, Problem, registeredAccount, revokeSession, snapshot, transact } from "../../../lib/demo-server";
+import { accountAction, AuthError, demoMode, endProviderSession, rotateStaffPassword, sessionUser } from "../../../lib/supabase-auth";
 
 export const runtime = "nodejs";
 const cookie = "campus_demo_session";
@@ -38,13 +38,16 @@ export async function GET(request: NextRequest) {
     const data = await transact(db => {
       if (user) {
         const ctx = registeredAccount(db, user);
-        return { state: snapshot(ctx.work, ctx.actor), token: undefined };
+        if (ctx.actor.suspended) {
+          return { state: snapshot(ctx.work, null), token: undefined, suspended: true };
+        }
+        return { state: accountSnapshot(ctx), token: undefined };
       }
       const ctx = initSession(db, providerToken ? undefined : request.cookies.get(cookie)?.value);
       return { state: snapshot(ctx.work, ctx.actor), token: ctx.token };
     });
     const response = reply({ state: data.state });
-    if (providerToken && !user) return clearSession(response, request);
+    if (providerToken && (!user || data.suspended)) return clearSession(response, request);
     return demoMode() && data.token ? setSession(response, request, data.token, 604800) : response;
   } catch (error) { return failure(error); }
 }
@@ -66,6 +69,18 @@ export async function POST(request: NextRequest) {
     if (!body || typeof body !== "object" || Array.isArray(body)) return reply({ message: "Invalid request." }, 400);
     const token = request.cookies.get(cookie)?.value;
     const providerToken = demoMode() ? undefined : request.cookies.get(providerCookie)?.value;
+    if (body.action === "authRotate") {
+      const user = providerToken ? await sessionUser(providerToken) : null;
+      if (!providerToken || !user) return reply({ message: "Sign in to continue." }, 401);
+      const needsSetup = await transact(db => accountSnapshot(registeredAccount(db, user)).staffSetup);
+      if (!needsSetup) return reply({ message: "This account has already been set up." }, 409);
+      await rotateStaffPassword(providerToken, body.password);
+      const state = await transact(db => {
+        finishStaffSetup(db, user.id);
+        return snapshot(initSession(db).work, null);
+      });
+      return clearSession(reply({ state, message: "Password updated. Log in with your new staff password." }), request);
+    }
     if (accountActions.has(body.action)) {
       if (demoMode()) return reply({ message: "Disable demo mode to use registered accounts." }, 409);
       const result = await accountAction(body.action, body);
@@ -73,13 +88,16 @@ export async function POST(request: NextRequest) {
         const data = await transact(db => {
           const ctx = registeredAccount(db, result.session.user);
           revokeSession(db, token);
-          return snapshot(ctx.work, ctx.actor);
+          return accountSnapshot(ctx);
         });
         const response = setSession(reply({ state: data, message: result.message }), request, "", 0);
         return setSession(response, request, result.session.access_token, result.session.expires_in, providerCookie);
       }
       const state = await transact(db => {
-        if (result.revoke) revokeSession(db, token, result.revoke);
+        if (result.revoke) {
+          finishStaffSetup(db, result.revoke);
+          revokeSession(db, token);
+        }
         const ctx = initSession(db, result.revoke ? undefined : token);
         return snapshot(ctx.work, ctx.actor);
       });
@@ -97,12 +115,16 @@ export async function POST(request: NextRequest) {
     }
     const user = providerToken ? await sessionUser(providerToken) : null;
     return await transact(async db => {
-      const ctx = user ? registeredAccount(db, user) :
-        providerToken ? null : getSession(db, token);
+      const account = user ? registeredAccount(db, user) : undefined;
+      const ctx = account ?? (providerToken ? null : getSession(db, token));
       if (!ctx) return reply({ message: "Your session expired. Sign in again to continue." }, 401);
+      if (account?.staffSetup || ctx.actor?.suspended) return reply({ message: "This account cannot use campus operations." }, 403);
       const result = await act(ctx, body);
-      const next = user ? registeredAccount(db, user) : getSession(db, token)!;
-      return reply({ ...result, state: snapshot(next.work, next.actor) });
+      const next = user ? accountSnapshot(registeredAccount(db, user)) : (() => {
+        const session = getSession(db, token)!;
+        return snapshot(session.work, session.actor);
+      })();
+      return reply({ ...result, state: next });
     });
   } catch (error) { return failure(error); }
 }

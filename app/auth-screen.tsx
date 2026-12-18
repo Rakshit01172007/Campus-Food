@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, MapPin, Utensils } from "lucide-react";
 import type { Send } from "./ui";
+import type { Snapshot } from "../lib/model";
 
 type Panel = "login" | "signup" | "code" | "forgot";
 
@@ -11,7 +12,7 @@ export function AuthScreen({ busy, ready, resetToken, send, goHome, finishReset,
   ready: boolean;
   resetToken: string | null;
   send: Send;
-  goHome: () => void;
+  goHome: (state: Snapshot) => void;
   finishReset: () => void;
   notice: { error?: boolean; text: string } | null;
   clearNotice: () => void;
@@ -64,7 +65,7 @@ export function AuthScreen({ busy, ready, resetToken, send, goHome, finishReset,
       const result = await send("authVerify", { email, code, password: pendingPassword.current });
       if (result) {
         pendingPassword.current = "";
-        goHome();
+        goHome(result.state as Snapshot);
       }
     } else if (panel === "signup") {
       const result = await send("authSignup", fields);
@@ -76,8 +77,9 @@ export function AuthScreen({ busy, ready, resetToken, send, goHome, finishReset,
       }
     } else if (panel === "forgot") {
       await send("authForgot", fields);
-    } else if (await send("authLogin", fields)) {
-      goHome();
+    } else {
+      const result = await send("authLogin", fields);
+      if (result) goHome(result.state as Snapshot);
     }
   }
 

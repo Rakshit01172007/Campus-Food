@@ -4,9 +4,10 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ASSETS, CATALOG, canDeliver, DEPARTMENTS, distance, EXPENSE_CATEGORIES, money, ORDER_STEPS, today, type Address, type Mode, type Slot } from "./catalog";
-import { billFor, type Actor, type Application, type Bill, type Campaign, type Daily, type Expense, type Intern, type Line, type Membership, type Order, type Poll, type Purchase, type Redemption, type RewardUse, type Snapshot } from "./model";
-import { authConfigured, demoMode, type SupabaseUser } from "./supabase-auth";
+import { billFor, type Actor, type Application, type AuditEntry, type Bill, type Campaign, type Daily, type Expense, type Intern, type Line, type Membership, type Order, type PartnershipRecord, type PaymentReview, type Poll, type Purchase, type Redemption, type RewardUse, type Snapshot, type SupportTicket } from "./model";
+import { authConfigured, demoMode, loadVerifiedUsers, type SupabaseUser } from "./supabase-auth";
 import type { MailEvent } from "./campus-mail";
+import { hostedStorage, hostedTransaction } from "./campus-store";
 
 const rid = randomUUID;
 const stamp = () => new Date().toISOString();
@@ -27,6 +28,9 @@ type Workspace = {
   interns: Intern[]; expenses: Expense[]; redemptions: Redemption[]; drafts: Draft[]; partnership: string; seedVersion?: number;
   campaigns?: Campaign[]; rewardUses?: RewardUse[];
   events?: MailEvent[];
+  audit?: AuditEntry[]; support?: SupportTicket[]; paymentReviews?: PaymentReview[]; partnershipRecord?: PartnershipRecord;
+  staffRotated?: string[]; accessOverrides?: Record<string, { role: "student" | "owner"; outletId?: string }>;
+  rotations?: Record<string, Partial<Record<Slot, string[]>>>;
 };
 export class Problem extends Error {
   constructor(message: string, public status = 400) { super(message); }
@@ -120,11 +124,11 @@ const weeklyMains: Record<string, Record<Slot, string[]>> = {
   },
 };
 const rotationDay = (date: string) => Math.floor(Date.parse(date) / 86_400_000);
-const seedMenus = (outlets: Workspace["outlets"]): Daily[] => outlets.flatMap(outlet => {
+const seedMenus = (outlets: Workspace["outlets"], overrides?: Workspace["rotations"]): Daily[] => outlets.flatMap(outlet => {
   const rotation = weeklyMains[outlet.id];
   if (!rotation) return [];
   return Array.from({ length: 7 }, (_, day) => (Object.keys(rotation) as Slot[]).map(slot => ({
-    outlet: outlet.id, date: today(day), slot, dish: rotation[slot][rotationDay(today(day)) % rotation[slot].length], source: "seed" as const,
+    outlet: outlet.id, date: today(day), slot, dish: (overrides?.[outlet.id]?.[slot] ?? rotation[slot])[rotationDay(today(day)) % 7], source: "seed" as const,
   }))).flat();
 });
 const initialPolls = (outlets: Workspace["outlets"]): Poll[] => outlets.flatMap(outlet =>
@@ -153,7 +157,7 @@ function newWorkspace(): Workspace {
 
 function rollSchedule(work: Workspace) {
   work.menus = work.menus.filter(menu => menu.source !== "seed" || menu.date >= today());
-  for (const menu of seedMenus(work.outlets)) {
+  for (const menu of seedMenus(work.outlets, work.rotations)) {
     if (!work.menus.some(row => row.outlet === menu.outlet && row.date === menu.date && row.slot === menu.slot)) work.menus.push(menu);
   }
   for (const poll of initialPolls(work.outlets)) {
@@ -200,6 +204,8 @@ function storage() {
 }
 
 export function transact<T>(action: (db: Db) => T | Promise<T>): Promise<T> {
+  if (!demoMode() && hostedStorage()) return hostedTransaction(action);
+  if (process.env.VERCEL) return Promise.reject(new Error("Persistent Campus storage is missing."));
   const next = (globalQueue.campusQueue ?? Promise.resolve()).catch(() => undefined).then(async () => {
     const sql = storage();
     sql.exec("BEGIN IMMEDIATE");
@@ -263,18 +269,51 @@ export function revokeSession(db: Db, token?: string, userId?: string) {
 
 export function registeredAccount(db: Db, user: SupabaseUser) {
   const work = registeredWorkspace(db);
+  const actor = syncVerifiedAccount(work, user);
+  const staffSetup = user.app_metadata?.campus_staff === "campusfood-managed-v1" && !(work.staffRotated ?? []).includes(user.id);
+  return { work, actor, staffSetup };
+}
+
+function syncVerifiedAccount(work: Workspace, user: SupabaseUser) {
   const adminIds = (process.env.CAMPUS_ADMIN_USER_IDS || "").split(",").map(id => id.trim()).filter(Boolean);
   let actor = work.users.find(row => row.id === user.id);
   if (!actor) {
     const name = string(user.user_metadata?.name, 100) || user.email?.split("@")[0] || "Campus member";
-    actor = { id: user.id, name, role: "student" };
+    actor = { id: user.id, name, role: "student", registeredAt: user.created_at ?? stamp() };
     work.users.push(actor);
     notify(work, actor.id, "welcome:" + actor.id, "Welcome to Campus Food", `Hi ${name}, your email is verified. You can now browse outlets around Graphic Era and manage your account.`);
   }
   actor.email = user.email;
-  if (adminIds.includes(user.id)) actor.role = "admin";
-  else if (actor.role === "admin") actor.role = "student";
-  return { work, actor };
+  actor.registeredAt ??= user.created_at;
+  const staff = user.app_metadata?.campus_staff === "campusfood-managed-v1";
+  const role = staff ? user.app_metadata?.campus_role : null;
+  const outlet = staff ? work.outlets.find(row => row.id === user.app_metadata?.campus_outlet) : undefined;
+  const previousAccess = work.accessOverrides?.[user.id];
+  if (role === "admin" || adminIds.includes(user.id)) actor.role = "admin";
+  else if (previousAccess) Object.assign(actor, previousAccess);
+  else if (role === "owner" && outlet) {
+    const conflict = work.users.some(other => other.id !== actor.id && other.role === "owner" && other.outletId === outlet.id);
+    requireThat(!conflict, "This outlet already has an assigned owner. Contact the project administrator.", 409);
+    Object.assign(actor, { role: "owner", outletId: outlet.id });
+  } else if (role === "intern" && outlet?.id === "campus-culinary-cafe") {
+    Object.assign(actor, { role: "intern", outletId: outlet.id });
+    if (!work.interns.some(row => row.user === user.id)) work.interns.push({
+      user: user.id, supervisor: "Campus Culinary Cafe", stipend: 0, paid: 0, shift: "Awaiting assignment",
+      attendance: "Awaiting first shift", hours: 0, feedback: "", tasks: [], reports: [], claims: [],
+    });
+  } else if (actor.role === "admin") actor.role = "student";
+  return actor;
+}
+
+export function finishStaffSetup(db: Db, userId: string) {
+  const rotated = registeredWorkspace(db).staffRotated ??= [];
+  if (!rotated.includes(userId)) rotated.push(userId);
+  revokeSession(db, undefined, userId);
+}
+
+export function accountSnapshot(ctx: ReturnType<typeof registeredAccount>) {
+  requireThat(!ctx.actor.suspended, "This CampusFood account is suspended. Contact campus support.", 403);
+  return { ...snapshot(ctx.work, ctx.staffSetup ? null : ctx.actor), staffSetup: ctx.staffSetup };
 }
 
 function paymentMode(): Snapshot["payments"] {
@@ -290,7 +329,7 @@ export function snapshot(work: Workspace, actor: Actor | null): Snapshot {
   const uid = actor?.id;
   const ownOutlet = actor?.role === "owner" ? actor.outletId : undefined;
   const isAdmin = actor?.role === "admin";
-  const own = <T extends { user: string; outlet: string }>(row: T) => row.user === uid || row.outlet === ownOutlet;
+  const own = <T extends { user: string; outlet: string }>(row: T) => isAdmin || (ownOutlet ? row.outlet === ownOutlet : row.user === uid);
   const intern = work.interns.find(i => i.user === uid);
   if (actor) notifyRewards(work, actor);
   const rewards = actor ? (work.campaigns ?? []).flatMap(campaign => {
@@ -311,8 +350,15 @@ export function snapshot(work: Workspace, actor: Actor | null): Snapshot {
     applications: work.applications.filter(a => isAdmin || a.user === uid),
     interns: work.interns.filter(i => isAdmin || ownOutlet === "campus-culinary-cafe" || i.user === uid)
       .map(i => ({ ...i, name: work.users.find(u => u.id === i.user)?.name })),
-    expenses: work.expenses.filter(e => e.outlet === ownOutlet),
-    menus: work.menus, students: isAdmin ? work.users.filter(u => u.role === "student").map(u => ({ ...u, birthday: undefined })) : [],
+    expenses: work.expenses.filter(e => isAdmin || e.outlet === ownOutlet),
+    menus: work.menus.filter(m => isAdmin || work.outlets.some(o => o.id === m.outlet && (o.active || o.id === ownOutlet))),
+    students: isAdmin ? work.users.filter(u => u.role === "student").map(u => ({ ...u, birthday: undefined })) : [],
+    accounts: isAdmin ? work.users.map(u => ({ ...u, role: work.interns.some(i => i.user === u.id) && u.role === "student" ? "intern" : u.role, birthday: undefined })) : [],
+    audit: isAdmin ? (work.audit ?? []).slice(-200).reverse() : [],
+    support: (work.support ?? []).filter(ticket => isAdmin || ticket.user === uid),
+    feedback: ownOutlet ? (work.support ?? []).filter(ticket => ticket.outlet === ownOutlet && ticket.rating).map(({ id, order, message, at, rating }) => ({ id, order, message, at, rating })) : [],
+    paymentReviews: isAdmin ? work.paymentReviews : undefined,
+    partnershipRecord: isAdmin ? work.partnershipRecord : undefined,
     partnership: work.partnership, payments: paymentMode(), demo: demoMode(), authReady: authConfigured(),
     partnerRequests: isAdmin ? work.users.filter(u => u.partnerRequest).map(({ id, name, email, partnerRequest }) => ({ id, name, email, partnerRequest })) : [],
     rewards, campaigns: isAdmin ? (work.campaigns ?? []).map(c => {
@@ -427,6 +473,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     return work.outlets.find(o => o.id === id)!;
   };
   const staff = () => requireThat(actor.role === "admin", "Admin approval is required.", 403);
+  const confirmed = () => requireThat(body.confirmed === true, "Confirm this change to continue.", 409);
   if (type === "birthday") {
     requireThat(customer, "A student account is required.", 403);
     const date = string(body.birthday, 12);
@@ -452,6 +499,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
       outlet: outlet?.id, dish: dish?.id, amount, budget, minimum: number(body.minimum, 0, 10000), enabled: true });
   } else if (type === "campaignStatus") {
     staff();
+    if (body.enabled === false) confirmed();
     const campaign = work.campaigns?.find(c => c.id === body.id);
     requireThat(campaign && typeof body.enabled === "boolean", "Select a campaign and status.");
     campaign.enabled = body.enabled;
@@ -462,12 +510,74 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     actor.partnerRequest = note;
   } else if (type === "partnerApprove") {
     staff();
+    confirmed();
     const applicant = work.users.find(user => user.id === body.id && user.partnerRequest && user.role === "student");
     const outlet = work.outlets.find(row => row.id === body.outlet);
     requireThat(applicant && outlet && !work.interns.some(i => i.user === applicant.id), "Choose an eligible applicant and an existing outlet.");
     requireThat(!work.users.some(user => user.role === "owner" && user.outletId === outlet.id), "This outlet already has an owner.", 409);
     Object.assign(applicant, { role: "owner", outletId: outlet.id, partnerRequest: undefined });
     notify(work, applicant.id, "partner:" + applicant.id, "Campus Food partner access approved", `You can manage ${outlet.name} in the partner portal.`);
+  } else if (type === "partnerReject") {
+    staff();
+    confirmed();
+    const applicant = work.users.find(user => user.id === body.id && user.partnerRequest);
+    requireThat(applicant, "There is no pending partner request.", 404);
+    delete applicant.partnerRequest;
+    notify(work, applicant.id, "partner-rejected:" + rid(), "Campus Food partner request reviewed", "Your request was declined. Contact campus support for more information.");
+  } else if (type === "syncAccounts") {
+    staff();
+    requireThat(!demoMode(), "The demo directory uses its isolated records.", 409);
+    for (const user of await loadVerifiedUsers()) syncVerifiedAccount(work, user);
+  } else if (type === "accountStatus" || type === "accountAccess") {
+    staff();
+    confirmed();
+    const target = work.users.find(user => user.id === body.id);
+    requireThat(target && target.id !== actor.id && target.role !== "admin", "This account cannot be changed here.", 403);
+    if (type === "accountStatus") {
+      requireThat(typeof body.suspended === "boolean", "Choose an account status.");
+      target.suspended = body.suspended;
+    } else {
+      requireThat(!work.interns.some(intern => intern.user === target.id), "Manage internship accounts through the internship roster.", 403);
+      const role = body.role;
+      requireThat(role === "student" || role === "owner", "Only student and outlet owner access can be assigned here.", 403);
+      const outlet = role === "owner" ? work.outlets.find(row => row.id === body.outlet) : undefined;
+      requireThat(role !== "owner" || outlet, "Select an outlet.");
+      requireThat(!outlet || !work.users.some(user => user.id !== target.id && user.role === "owner" && user.outletId === outlet.id), "This outlet already has an assigned owner.", 409);
+      const access: { role: "student" | "owner"; outletId?: string } = { role, outletId: outlet?.id };
+      Object.assign(target, access);
+      (work.accessOverrides ??= {})[target.id] = access;
+    }
+  } else if (type === "supportSubmit") {
+    requireThat(customer, "Use a student account to contact campus support.", 403);
+    const subject = string(body.subject, 100), message = string(body.message, 1200);
+    const order = body.order ? work.orders.find(row => row.id === body.order && row.user === uid) : undefined;
+    requireThat(subject && message && (!body.order || order), "Enter a subject, message and a valid order if applicable.");
+    const rating = body.rating ? number(body.rating, 1, 5) : undefined;
+    if (rating) {
+      requireThat(order && order.step === ORDER_STEPS[order.mode].length - 1, "Feedback is available after your order is complete.");
+      requireThat(!(work.support ?? []).some(ticket => ticket.order === order.id && ticket.rating), "Feedback is already recorded for this order.", 409);
+    }
+    (work.support ??= []).push({ id: rid(), user: uid, order: order?.id, outlet: order?.outlet, subject, message, rating, status: "Open", at: stamp() });
+  } else if (type === "supportReview") {
+    staff();
+    const ticket = work.support?.find(row => row.id === body.id);
+    requireThat(ticket, "Support ticket not found.", 404);
+    requireThat(body.status === "Open" || body.status === "In review" || body.status === "Resolved", "Select a ticket status.");
+    if (body.status === "Resolved") confirmed();
+    ticket.status = body.status;
+    ticket.reply = string(body.reply, 1200);
+    if (ticket.reply) notify(work, ticket.user, "support-reply:" + rid(), "CampusFood support replied", "Open the support section of your account to read the reply.");
+  } else if (type === "paymentReview") {
+    staff();
+    const reference = string(body.id, 80);
+    requireThat(/^pay_[a-zA-Z0-9]+$/.test(reference) && work.drafts.some(draft => draft.paidRef === reference && draft.completed), "Recorded Razorpay payment not found.", 404);
+    const payment = await razorpay("payments/" + encodeURIComponent(reference));
+    requireThat(payment.id === reference && typeof payment.status === "string" && typeof payment.amount_refunded === "number", "Payment status could not be verified.", 502);
+    const reviews = work.paymentReviews ??= [];
+    const previous = reviews.find(review => review.reference === reference);
+    const next = { reference, status: payment.status, refunded: payment.amount_refunded / 100, checkedAt: stamp() };
+    if (previous) Object.assign(previous, next);
+    else reviews.push(next);
   } else if (type === "enroll") {
     requireThat(customer && !actor.verified, "This student is already verified.", 403);
     const name = string(body.name), course = string(body.course), enrollment = string(body.enrollment);
@@ -475,6 +585,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     Object.assign(actor, { name, course, enrollment: "Pending" });
   } else if (type === "studentReview") {
     staff();
+    confirmed();
     const student = work.users.find(u => u.id === body.id && u.role === "student");
     requireThat(student?.enrollment === "Pending", "This enrollment is not pending.");
     student.verified = body.approved === true;
@@ -507,7 +618,12 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     requireThat(draft.payment !== "Simulated" || demoMode(), "Simulated checkout is disabled.", 403);
     requireThat(Date.now() - draft.at < quoteLifetime, "This checkout expired. Review your cart again.");
     const { purchase, bill, lines, outlet, plan, rewardCost } = quote(work, actor, draft.purchase, draft.id);
-    requireThat(JSON.stringify(bill) === JSON.stringify(draft.bill) && JSON.stringify(lines) === JSON.stringify(draft.lines),
+    requireThat(bill.subtotal === draft.bill.subtotal && bill.discount === draft.bill.discount &&
+      bill.delivery === draft.bill.delivery && bill.total === draft.bill.total &&
+      lines.length === draft.lines.length && lines.every((line, index) => {
+        const saved = draft.lines[index];
+        return line.id === saved.id && line.name === saved.name && line.price === saved.price && line.qty === saved.qty;
+      }),
       "Items or prices changed. Review your cart again.", 409);
     let reference = "SIM-" + draft.id.slice(0, 8);
     if (draft.payment === "Razorpay test") {
@@ -623,10 +739,28 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const outlet = owned(body.outlet);
     const slot = body.slot as Slot;
     const dish = string(body.dish);
-    const date = body.tomorrow === true ? today(1) : today();
+    const date = body.dateISO ? string(body.dateISO, 10) : body.tomorrow === true ? today(1) : today();
+    requireThat(validDate(date) && date >= today() && date <= today(6), "Choose a date in the next seven days.");
     requireThat(slots.includes(slot) && outlet.menu.some(d => d.id === dish && d.slots.includes(slot)), "Select a dish available for this meal period.");
     requireThat(!work.polls.some(p => p.outlet === outlet.id && p.slot === slot && p.date === date && p.confirmed !== undefined), "This menu was finalized by a student poll.");
     saveMenu(work, { outlet: outlet.id, date, slot, dish, source: "owner" });
+  } else if (type === "rotation") {
+    const outlet = owned(body.outlet);
+    const slot = body.slot as Slot;
+    const dishes = body.dishes;
+    requireThat(outlet.type !== "Cafe" && slots.includes(slot) && Array.isArray(dishes) && dishes.length === 7 &&
+      dishes.every(id => outlet.menu.some(dish => dish.id === id && dish.slots.includes(slot))), "Choose seven valid dishes for this meal period.");
+    const perOutlet = (work.rotations ??= {})[outlet.id] ??= {};
+    // The form starts on today's date; store each choice at its corresponding rotation index.
+    const start = rotationDay(today()) % 7;
+    perOutlet[slot] = Array.from({ length: 7 }, (_, day) => dishes[(day - start + 7) % 7]);
+    work.menus = work.menus.filter(menu => menu.outlet !== outlet.id || menu.slot !== slot || menu.source !== "seed");
+    rollSchedule(work);
+  } else if (type === "outletHours") {
+    const outlet = owned(body.outlet);
+    const hours = string(body.hours, 100);
+    requireThat(hours.length >= 5, "Enter operating hours.");
+    outlet.hours = hours;
   } else if (type === "addDish") {
     const outlet = owned(body.outlet);
     const name = string(body.name, 70), slot = body.slot as Slot, image = string(body.image, 40);
@@ -641,13 +775,31 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const outlet = owned(body.outlet);
     if (type === "capacity") outlet.capacity = number(body.capacity, 1, 500);
     else if (type === "plan") {
+      requireThat(outlet.type !== "Cafe", "This cafe does not offer memberships.", 403);
       const plan = outlet.plans.find(p => p.id === body.id);
-      requireThat(plan, "Plan not found.", 404);
-      plan.price = number(body.price, 1, 50_000);
+      if (body.id) requireThat(plan, "Plan not found.", 404);
+      const price = number(body.price, 1, 50_000);
+      if (plan && body.name === undefined) plan.price = price;
+      else {
+        const name = string(body.name, 75);
+        const mealSlots = slots.filter(slot => Array.isArray(body.slots) && body.slots.includes(slot));
+        requireThat(name && mealSlots.length > 0 && !outlet.plans.some(row => row.id !== plan?.id && row.name.toLowerCase() === name.toLowerCase()), "Enter a unique plan name and select at least one meal period.");
+        const days = number(body.days, 1, 30);
+        const fee = body.fee === undefined ? plan?.fee ?? 0 : number(body.fee, 0, 1000);
+        const values = { name, price, slots: mealSlots, days, fee };
+        if (plan) Object.assign(plan, values);
+        else outlet.plans.push({ id: rid(), ...values });
+      }
     } else {
       const dish = outlet.menu.find(d => d.id === body.id);
       requireThat(dish, "Dish not found.", 404);
       Object.assign(dish, { price: number(body.price, 1, 10000), stock: number(body.stock, 0, 1000) });
+      if (body.name !== undefined) {
+        const name = string(body.name, 70);
+        const image = string(body.image, 40);
+        requireThat(name && (!image || Object.hasOwn(ASSETS, image)) && !outlet.menu.some(row => row.id !== dish.id && row.name.toLowerCase() === name.toLowerCase()), "Choose a unique dish name and a supported image.");
+        Object.assign(dish, { name, image: image || undefined, ingredients: string(body.ingredients, 150), veg: body.diet === "Vegetarian" });
+      }
     }
   } else if (type === "expense") {
     const outlet = owned(body.outlet);
@@ -655,7 +807,9 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     requireThat(EXPENSE_CATEGORIES.includes(category), "Choose an expense category.");
     const note = string(body.note, 240);
     requireThat(note, "Add an expense description.");
-    work.expenses.push({ id: rid(), outlet: outlet.id, date: today(), category, note, amount: number(body.amount, 1, 1_000_000) });
+    const date = body.date ? string(body.date, 10) : today();
+    requireThat(validDate(date) && date <= today(), "Enter an expense date on or before today.");
+    work.expenses.push({ id: rid(), outlet: outlet.id, date, category, note, amount: number(body.amount, 1, 1_000_000) });
   } else if (type === "apply") {
     requireThat(customer && actor.verified && /hotel management|bhm/i.test(actor.course ?? ""), "Only verified Hotel Management students can apply.", 403);
     requireThat(!work.interns.some(i => i.user === uid) && !work.applications.some(a => a.user === uid && a.status !== "Rejected"), "An active application or internship already exists.", 409);
@@ -671,6 +825,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const application = work.applications.find(a => a.id === body.id);
     requireThat(application, "Application not found.", 404);
     const status = body.status as Application["status"];
+    if (status === "Approved" || status === "Rejected") confirmed();
     const options: Partial<Record<Application["status"], Application["status"][]>> = {
       Submitted: ["Under review", "Approved", "Rejected"], "Under review": ["Approved", "Rejected"], Approved: ["Enrolled"],
     };
@@ -703,7 +858,9 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
       const title = string(body.title, 140);
       requireThat(title, "Enter a task description.");
       requireThat(!intern.tasks.some(task => !task.done && task.title.toLowerCase() === title.toLowerCase()), "An open task with this title already exists.", 409);
-      const task = { id: rid(), title, done: false };
+      const due = string(body.due, 10) || today();
+      requireThat(validDate(due), "Choose a valid task due date.");
+      const task = { id: rid(), title, done: false, due };
       intern.tasks.push(task);
       notify(work, intern.user, "intern-task:" + task.id, "New internship task", title);
     } else if (body.claim) {
@@ -713,11 +870,22 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
       notify(work, intern.user, "intern-claim:" + claim.id, "Internship reimbursement update", `Your ${money(claim.amount)} reimbursement request was ${claim.status.toLowerCase()}.`);
     } else {
       const stipend = number(body.stipend, 0, 100_000);
-      Object.assign(intern, { stipend, paid: number(body.paid, 0, stipend), hours: number(body.hours, 0, 400),
-        shift: string(body.shift), attendance: string(body.attendance), feedback: string(body.feedback, 300) });
+      const paid = number(body.paid, 0, stipend), hours = number(body.hours, 0, 400);
+      const shift = string(body.shift), attendance = string(body.attendance);
+      const date = string(body.date, 10) || today();
+      requireThat(validDate(date) && date <= today(), "Choose a valid attendance date on or before today.");
+      const month = date.slice(0, 7);
+      intern.attendanceLog = [...(intern.attendanceLog ?? []).filter(row => row.date !== date), { date, shift, status: attendance, hours }];
+      intern.stipendLog = [...(intern.stipendLog ?? []).filter(row => row.month !== month), { month, stipend, paid }];
+      const latest = intern.attendanceLog.reduce((a, b) => a.date > b.date ? a : b);
+      const latestPay = intern.stipendLog.reduce((a, b) => a.month > b.month ? a : b);
+      Object.assign(intern, { stipend: latestPay.stipend, paid: latestPay.paid,
+        hours: latest.hours, shift: latest.shift, attendance: latest.status, feedback: string(body.feedback, 300) });
     }
   } else if (type === "outletReview") {
     staff();
+    confirmed();
+    requireThat(typeof body.active === "boolean", "Select a listing status.");
     const outlet = work.outlets.find(o => o.id === body.id);
     requireThat(outlet, "Outlet not found.", 404);
     outlet.active = body.active === true;
@@ -726,7 +894,17 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     const note = string(body.note, 240);
     requireThat(note, "Add a partnership status.");
     work.partnership = note;
+    if (body.reviewDate !== undefined) {
+      const reviewDate = string(body.reviewDate, 10);
+      requireThat(!reviewDate || validDate(reviewDate), "Enter a valid review date.");
+      work.partnershipRecord = { contact: string(body.contact, 100), reviewDate, updatedAt: stamp() };
+    }
   } else throw new Problem("Unknown action.", 404);
+  if (actor.role === "owner" || actor.role === "admin") {
+    const audit = work.audit ??= [];
+    audit.push({ id: rid(), actor: actor.id, name: actor.name, action: type,
+      record: string(body.id, 80) || string(body.outlet, 80) || undefined, at: stamp() });
+  }
   return {};
 }
 
