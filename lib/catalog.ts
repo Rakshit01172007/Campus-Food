@@ -30,7 +30,12 @@ export const DEMO_ADDRESS: Address = { lat: CAMPUS.lat, lng: CAMPUS.lng, label: 
 export const HOSTEL_ADDRESS: Address = { lat: 30.2672, lng: 77.997, label: "Campus hostel pickup point · demo", source: "demo" };
 export const RADIUS = Number(process.env.NEXT_PUBLIC_PILOT_RADIUS_KM) || 3;
 export const OFFER = "CAMPUS30";
-export const DELIVERY_FEE = 25;
+export type DeliveryEstimate = { distanceKm: number; fee: number; basis: "road" | "straight-line" };
+export function deliveryEstimate(kilometers: number, basis: DeliveryEstimate["basis"]): DeliveryEstimate {
+  const meters = Math.max(0, Math.round(kilometers * 1000));
+  return { distanceKm: meters / 1000, fee: 15 + 5 * Math.max(0, Math.ceil(meters / 1000) - 1), basis };
+}
+export const localDeliveryEstimate = (outlet: Point, address: Point) => deliveryEstimate(distance(outlet, address), "straight-line");
 export const money = (value: number) => "₹" + value.toLocaleString("en-IN");
 export const today = (offset = 0, now = Date.now()) => new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",

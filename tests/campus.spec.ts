@@ -33,7 +33,7 @@ test("location, delivery order, quantity, persistence and rider timeline", async
   await context.grantPermissions(["geolocation"]);
   await context.setGeolocation({ latitude: CAMPUS.lat, longitude: CAMPUS.lng, accuracy: 12 });
   await open(page, "home");
-  await page.getByRole("button", { name: /Graphic Era/ }).click();
+  await page.locator(".location-btn").click();
   await page.getByRole("button", { name: "Use current location" }).click();
   await expect(page.getByText("GPS accuracy ±12 m", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: /Graphic Era Main Gate/ }).click();
@@ -59,7 +59,7 @@ test("location, delivery order, quantity, persistence and rider timeline", async
   const current = await page.request.get("/api/campus").then(r => r.json()) as ApiResult;
   const order = current.state.orders[0];
   expect(order.lines.find(l => l.id === "sandwich")?.qty).toBe(2);
-  expect(order.bill.total).toBe(192);
+  expect(order.bill.total).toBe(order.bill.subtotal - order.bill.discount + (order.bill.deliveryEstimate?.fee ?? 0));
   await scenario(page.request, "owner:campus-brew-cafe");
   for (const step of [0, 1, 2, 3, 4]) await action(page.request, "orderAdvance", { id: order.id, step });
   await scenario(page.request, "student");
@@ -77,14 +77,14 @@ test("demo map and manual fallback after denied location", async ({ page }) => {
     Object.defineProperty(navigator, "geolocation", { value: { getCurrentPosition: (_success: unknown, failure: (value: object) => void) => failure({ code: 1 }) } });
   });
   await open(page, "home");
-  await page.getByRole("button", { name: /Graphic Era/ }).click();
+  await page.locator(".location-btn").click();
   if (screenshots) await page.screenshot({ path: join(screenshots, "location-selector-390.png") });
   await page.getByRole("button", { name: "Use current location" }).click();
   await expect(page.getByText("Location permission was denied", { exact: false })).toBeVisible();
-  await page.getByRole("textbox", { name: "Address search or label" }).fill("Bell Road pickup");
-  await page.locator(".campus-map").click({ position: { x: 115, y: 109 } });
+  await page.getByRole("textbox", { name: "Address search or label" }).fill("Graphic Era");
+  await page.getByRole("button", { name: /Graphic Era Main Gate/ }).click();
   await page.getByRole("button", { name: "Confirm delivery location" }).click();
-  await expect(page.getByRole("button", { name: /Bell Road pickup/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Graphic Era Main Gate/ })).toBeVisible();
   await page.getByRole("button", { name: "Show map" }).click();
   await expect(page.locator(".map-marker.outlet")).toHaveCount(5);
   const mapBounds = await page.locator(".campus-map").boundingBox();

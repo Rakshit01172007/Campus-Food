@@ -9,6 +9,8 @@ import { authConfigured, demoMode, loadVerifiedUsers, type SupabaseUser } from "
 import type { MailEvent } from "./campus-mail";
 import { hostedStorage, hostedTransaction } from "./campus-store";
 import { optimizeMenuImage, saveMenuImage } from "./menu-images";
+import { quoteDelivery } from "./delivery-routes";
+import type { DeliveryEstimate } from "./catalog";
 
 const rid = randomUUID;
 const stamp = () => new Date().toISOString();
@@ -383,7 +385,7 @@ function validateAddress(input: Address | undefined): Address {
   return { lat: input.lat, lng: input.lng, label: string(input.label), source: input.source };
 }
 
-function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string) {
+function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string, delivery?: DeliveryEstimate) {
   requireThat(input && typeof input === "object", "Checkout details are missing.");
   const outlet = work.outlets.find(o => o.id === input.outlet && o.active);
   requireThat(outlet, "This outlet is unavailable.");
@@ -443,7 +445,8 @@ function quote(work: Workspace, actor: Actor, input: Purchase, draftId?: string)
     if (addOn) lines.push(addOn);
     purchase.reward = campaign.id;
   }
-  return { purchase, lines, bill: billFor(subtotal, input.mode, purchase.coupon, !!plan, discount), outlet, plan, rewardCost };
+  return { purchase, lines, bill: billFor(subtotal, input.mode, purchase.coupon, !!plan, discount, delivery,
+    plan ? plan.days * plan.slots.length : 1), outlet, plan, rewardCost };
 }
 
 async function razorpay(path: string, payload?: object) {
@@ -528,8 +531,9 @@ function completePurchase(work: Workspace, draft: Draft, reference: string) {
   if (purchase.planId) {
     requireThat(plan, "The paid membership needs campus support to restore its plan details.", 409);
     const total = plan.slots.length * plan.days;
-    work.memberships.push({ id, user, outlet: purchase.outlet, planId: plan.id, name: plan.name, mode: purchase.mode, fee: plan.fee,
-      slots: plan.slots, total, remaining: total, start: today(), expiry: today(30), status: "Active", reference, paid: bill.total, at: stamp() });
+    work.memberships.push({ id, user, outlet: purchase.outlet, planId: plan.id, name: plan.name, mode: purchase.mode, fee: bill.deliveryEstimate?.fee ?? 0,
+      slots: plan.slots, total, remaining: total, start: today(), expiry: today(30), status: "Active", reference, paid: bill.total,
+      deliveryPaid: bill.delivery, address: purchase.address, at: stamp() });
   } else {
     for (const line of lines) {
       const dish = outlet?.menu.find(row => row.id === line.id);
@@ -574,7 +578,13 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
   };
   const staff = () => requireThat(actor.role === "admin", "Admin approval is required.", 403);
   const confirmed = () => requireThat(body.confirmed === true, "Confirm this change to continue.", 409);
-  if (type === "birthday") {
+  if (type === "deliveryQuote") {
+    requireThat(customer, "Use a student account to check delivery.", 403);
+    const outlet = work.outlets.find(o => o.id === body.outlet && o.active);
+    const address = validateAddress(body.address as Address);
+    requireThat(outlet && canDeliver(outlet, address), "This address is outside the outlet's delivery area.");
+    return { delivery: await quoteDelivery(outlet, address) };
+  } else if (type === "birthday") {
     requireThat(customer, "A student account is required.", 403);
     const date = string(body.birthday, 12);
     if (body.consent !== true) {
@@ -730,7 +740,11 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     } else if (existing) {
       throw new Problem("This checkout expired. Start a new checkout.", 409);
     }
-    const { purchase, bill, lines, plan, rewardCost } = quote(work, actor, input);
+    const deliveryOutlet = input.mode === "Delivery" ? work.outlets.find(o => o.id === input.outlet && o.active) : undefined;
+    const deliveryAddress = input.mode === "Delivery" ? validateAddress(input.address) : undefined;
+    if (deliveryAddress) requireThat(deliveryOutlet && canDeliver(deliveryOutlet, deliveryAddress), "This address is outside the outlet's delivery area.");
+    const delivery = deliveryOutlet && deliveryAddress ? await quoteDelivery(deliveryOutlet, deliveryAddress) : undefined;
+    const { purchase, bill, lines, plan, rewardCost } = quote(work, actor, input, undefined, delivery);
     const draft: Draft = { id: rid(), user: uid, dedupe, fingerprint, purchase, bill, lines, at: Date.now(), payment, rewardCost,
       planTerms: plan && structuredClone(plan) };
     work.drafts.push(draft);
@@ -763,7 +777,7 @@ export async function act(ctx: { work: Workspace; actor: Actor | null; session?:
     } else {
       requireThat(demoMode() && type === "complete", "Simulated checkout is disabled.", 403);
       requireThat(Date.now() - draft.at < quoteLifetime, "This checkout expired. Review your cart again.");
-      const { bill, lines } = quote(work, actor, draft.purchase, draft.id);
+      const { bill, lines } = quote(work, actor, draft.purchase, draft.id, draft.bill.deliveryEstimate);
       requireThat(bill.subtotal === draft.bill.subtotal && bill.discount === draft.bill.discount &&
         bill.delivery === draft.bill.delivery && bill.total === draft.bill.total && lines.length === draft.lines.length &&
         lines.every((line, index) => {

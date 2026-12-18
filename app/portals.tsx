@@ -189,12 +189,12 @@ export function Partner({ state, send, go, busy }: Props) {
               slots: ["Breakfast", "Lunch", "Dinner"].filter(slot => data["plan-" + slot]) })}>
               <Field name="name" label="Plan name" value={plan?.name} /><Field name="price" type="number" label="Monthly price ₹" value={plan?.price} />
               <Field name="days" type="number" label="Meal days per month" value={plan?.days ?? 26} />
-              {outlet.modes.includes("Delivery") && <Field name="fee" type="number" label="Per-meal delivery fee ₹" value={plan?.fee ?? 0} />}
+              {outlet.modes.includes("Delivery") && <p className="small muted">Delivery charges are calculated from the customer's location at checkout.</p>}
               <div className="check-grid">{(["Breakfast", "Lunch", "Dinner"] as const).map(slot => <label key={slot}>
                 <input type="checkbox" name={"plan-" + slot} defaultChecked={plan?.slots.includes(slot)} />{slot}</label>)}</div>
             </Form></details>)}
-          <RecordTable headers={["Plan", "Status", "Meals left", "Expires"]} rows={state.memberships.map(row => ({ id: row.id,
-            cells: [row.name, row.expiry <= today() ? "Expired" : row.status, row.remaining, dateLabel(row.expiry)],
+          <RecordTable headers={["Plan", "Status", "Meals left", "Expires", "Delivery address"]} rows={state.memberships.map(row => ({ id: row.id,
+            cells: [row.name, row.expiry <= today() ? "Expired" : row.status, row.remaining, dateLabel(row.expiry), row.address?.label ?? "—"],
           }))} empty="No recorded subscriptions yet." /></section>}
         {tab === "Voting & menus" && <>
           <section className="panel"><SectionTitle title="Publish a daily menu" />

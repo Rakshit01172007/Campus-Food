@@ -1,10 +1,10 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, Clock3, IndianRupee, MapPin, PackageCheck, TicketCheck } from "lucide-react";
-import { canDeliver, canOrderDish, dateLabel, dishPrice, MEAL_TIMES, money, OFFER, ORDER_STEPS, today, type Address, type Mode, type Outlet, type Plan } from "../lib/catalog";
+import { canDeliver, canOrderDish, dateLabel, dishPrice, localDeliveryEstimate, MEAL_TIMES, money, OFFER, ORDER_STEPS, today, type Address, type DeliveryEstimate, type Mode, type Outlet, type Plan } from "../lib/catalog";
 import { billFor, type Bill, type Snapshot } from "../lib/model";
-import { BillRows, Empty, Quantity, SectionTitle, type Navigate, type Send } from "./ui";
+import { BillRows, campusRequest, Empty, Quantity, SectionTitle, type Navigate, type Send } from "./ui";
 import type { Cart, Change } from "./market";
 
 type GatewayPayload = { razorpay_payment_id: string; razorpay_order_id: string; razorpay_signature: string };
@@ -47,6 +47,21 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
   const [roadEstimate, setRoadEstimate] = useState<{ address: Address; label: string }>();
   const [estimating, setEstimating] = useState(false);
   const [paidProof, setPaidProof] = useState<{ id: string; payload: GatewayPayload }>();
+  const [deliveryQuote, setDeliveryQuote] = useState<{ key: string; estimate: DeliveryEstimate }>();
+  const deliveryKey = outlet && address && mode === "Delivery" && canDeliver(outlet, address)
+    ? `${outlet.id}:${address.lat},${address.lng}` : "";
+  const outletId = outlet?.id, outletLat = outlet?.lat, outletLng = outlet?.lng;
+  const addressLat = address?.lat, addressLng = address?.lng, addressLabel = address?.label, addressSource = address?.source;
+  useEffect(() => {
+    if (!deliveryKey || !outletId || outletLat === undefined || outletLng === undefined || addressLat === undefined || addressLng === undefined || !addressSource) return;
+    let cancelled = false;
+    const point = { lat: addressLat, lng: addressLng, label: addressLabel ?? "Delivery address", source: addressSource };
+    const fallback = localDeliveryEstimate({ lat: outletLat, lng: outletLng }, point);
+    void campusRequest({ action: "deliveryQuote", outlet: outletId, address: point }).then(result => {
+      if (!cancelled) setDeliveryQuote({ key: deliveryKey, estimate: result.delivery as DeliveryEstimate ?? fallback });
+    }).catch(() => { if (!cancelled) setDeliveryQuote({ key: deliveryKey, estimate: fallback }); });
+    return () => { cancelled = true; };
+  }, [deliveryKey, outletId, outletLat, outletLng, addressLat, addressLng, addressLabel, addressSource]);
   const guard = useRef(false);
   const dedupe = useRef({ key: "", payload: "" });
   const lines = (cart?.items ?? []).flatMap(l => {
@@ -57,13 +72,16 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
   const rewards = (state.rewards ?? []).filter(reward => !reward.redeemed && (!reward.outlet || reward.outlet === outlet?.id));
   const reward = !plan ? rewards.find(option => option.id === rewardId && subtotal >= option.minimum) : undefined;
   const rewardDiscount = reward?.offer === "Discount" ? Math.max(0, Math.min(reward.amount, subtotal - 1)) : undefined;
-  const bill = billFor(subtotal, mode, coupon && !reward ? OFFER : undefined, !!plan, rewardDiscount);
+  const estimate = deliveryQuote?.key === deliveryKey ? deliveryQuote?.estimate : undefined;
+  const bill = billFor(subtotal, mode, coupon && !reward ? OFFER : undefined, !!plan, rewardDiscount, estimate,
+    plan ? plan.days * plan.slots.length : 1);
   if (!outlet || (!plan && !lines.length)) return <main className="page-shell"><Empty title="Your cart is empty" text="Add a dish from any campus outlet to start."><button className="primary" onClick={() => go("directory")}>Browse food</button></Empty></main>;
-  const available = !!state.actor && state.payments !== "Unavailable" && (mode !== "Delivery" || canDeliver(outlet, address)) &&
+  const available = !!state.actor && state.payments !== "Unavailable" && (mode !== "Delivery" || !!estimate && canDeliver(outlet, address)) &&
     (!!plan || lines.every(l => canOrderDish(l) && l.stock >= l.qty));
   const checkoutHint = !state.actor ? "Sign in to continue."
     : state.payments === "Unavailable" ? "Payments are temporarily unavailable. Please try again later."
     : mode === "Delivery" && !canDeliver(outlet, address) ? "Choose Pickup or Dine-in, or change your delivery address."
+    : mode === "Delivery" && !estimate ? "Calculating delivery charge…"
     : !plan && lines.some(l => !canOrderDish(l) || l.stock < l.qty) ? "An item is unavailable in the requested quantity. Update your cart."
     : "";
   const purchase = { outlet: outlet.id, items: plan ? [] : cart?.items ?? [], planId: plan?.id, mode,
@@ -81,7 +99,7 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
       if (!response.ok) throw new Error(data.message);
       setRoadEstimate({ address, label: `${(data.meters / 1000).toFixed(1)} km · about ${data.minutes} min by road · Google Maps` });
     } catch {
-      setRoadEstimate({ address, label: "Road estimate unavailable. Campus delivery eligibility still applies." });
+      setRoadEstimate({ address, label: "Road estimate unavailable. The delivery charge uses the displayed estimate." });
     } finally { setEstimating(false); }
   }
 
@@ -143,7 +161,7 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
         </section>
         <section className="panel"><h2>How would you like it?</h2>
           <div className="form-buttons">{outlet.modes.map(m => <button key={m} className={"chip " + (mode === m ? "selected" : "")} aria-pressed={mode === m} onClick={() => { setMode(m); setDraftId(undefined); }}>{m}</button>)}</div>
-          {mode === "Delivery" ? <div className="delivery-choice"><MapPin size={20} /><div><strong>{address?.label ?? "Choose your delivery address"}</strong><p>{address && !canDeliver(outlet, address) ? "Outside this outlet’s delivery area. Choose pickup, dine-in, or another address." : plan ? `${money(plan.fee)} per delivered meal, payable to the outlet during the demo.` : "Pilot campus delivery"}</p></div>
+          {mode === "Delivery" ? <div className="delivery-choice"><MapPin size={20} /><div><strong>{address?.label ?? "Choose your delivery address"}</strong><p>{address && !canDeliver(outlet, address) ? "Outside this outlet’s delivery area. Choose pickup, dine-in, or another address." : estimate ? `${estimate.distanceKm.toFixed(2)} km · ${estimate.basis} estimate · ${money(estimate.fee)}${plan ? " per meal, included in checkout total" : " delivery"}` : "Choose an address to calculate delivery."}</p></div>
             <button className="text-link" onClick={() => { locate(); setDraftId(undefined); }}>{address ? "Change" : "Select"}</button></div>
             : <div className="delivery-choice"><MapPin size={20} /><div><strong>{outlet.area} · simulated outlet</strong><p>{mode === "Dine-in" ? "Meal service at the outlet" : "Collect at the outlet counter"}</p></div></div>}
           {!plan && mode === "Pickup" && <label className="field">Pickup time<select value={pickupTime} onChange={e => { setPickupTime(e.target.value); setDraftId(undefined); }}><option>As soon as ready</option><option>In 30–45 minutes</option><option>In 45–60 minutes</option></select></label>}
@@ -151,6 +169,7 @@ export function Checkout({ outlet, plan, cart, address, change, locate, send, go
             <button className="text-link" disabled={estimating} onClick={estimateRoadTrip}>{estimating ? "Checking route…" : "Estimate road distance and time"}</button>
             {roadEstimate?.address === address && <p role="status" className="small muted">{roadEstimate.label}</p>}
           </div>}
+          {mode === "Delivery" && <p className="small muted">Delivery starts at ₹15 for up to 1 km, plus ₹5 per additional started kilometre. Pickup and dine-in are free.</p>}
         </section>
         <section className="panel"><h2>Payment method</h2><div className="payment-choice"><IndianRupee size={21} /><div><strong>{state.payments === "Simulated" ? "Campus demo payment" : "Razorpay Test Checkout"}</strong>
           <p>{state.payments === "Simulated" ? "No money is charged. Confirming records a demo order." : state.payments === "Unavailable" ? "Ask the campus team to configure Razorpay Test Mode." : "Test transactions only."}</p></div></div></section>
@@ -229,6 +248,8 @@ export function Memberships({ state, go, send, busy }: { state: Snapshot; go: Na
         <div className="member-balance"><strong>{m.remaining}</strong><span>of {m.total} meals left</span></div>
         <progress max={m.total} value={m.remaining} aria-label="Remaining meals" />
         <p>{m.mode} · {dateLabel(m.start)} – {dateLabel(m.expiry)} · {money(m.paid)} paid</p>
+        {m.deliveryPaid !== undefined && m.mode === "Delivery" && <p className="small muted">Delivery prepaid · {money(m.deliveryPaid)} total · {money(m.fee)} per meal</p>}
+        {m.address && <p className="small muted">Delivery address · {m.address.label}</p>}
         <details className="ops-row"><summary>Payment receipt</summary><p>{m.reference} · {m.slots.join(", ")}</p>
           <p>{money(m.paid)} paid · {dateLabel(m.at)}</p><button className="outline" onClick={() => window.print()}>Print receipt</button></details>
         {usable && <div className="form-buttons"><label className="field">Meal to redeem<select value={slot} onChange={e => setChosen({ ...chosen, [m.id]: e.target.value })}>{m.slots.map(s => <option key={s}>{s}</option>)}</select></label>

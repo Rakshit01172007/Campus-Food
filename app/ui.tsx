@@ -50,11 +50,13 @@ export function Quantity({ name, qty, set, disabled }: { name: string; qty: numb
   </div> : <button className="add" aria-label={"Add " + name} disabled={disabled} onClick={() => set(1)}>{disabled ? "Sold out" : "ADD"}{!disabled && <Plus size={15} />}</button>;
 }
 
-export function BillRows({ bill }: { bill: { subtotal: number; discount: number; delivery: number; total: number } }) {
+export function BillRows({ bill }: { bill: { subtotal: number; discount: number; delivery: number; total: number; deliveryMeals?: number;
+  deliveryEstimate?: { distanceKm: number; fee: number; basis: string } } }) {
   return <dl className="bill-rows">
     <div><dt>Item subtotal</dt><dd>{money(bill.subtotal)}</dd></div>
     {bill.discount > 0 && <div className="positive"><dt>Campus offer</dt><dd>−{money(bill.discount)}</dd></div>}
-    <div><dt>Delivery fee</dt><dd>{bill.delivery ? money(bill.delivery) : "₹0"}</dd></div>
+    <div><dt>Delivery fee{bill.deliveryMeals ? ` (${bill.deliveryMeals} meals × ${money(bill.deliveryEstimate?.fee ?? 0)})` : ""}</dt><dd>{money(bill.delivery)}</dd></div>
+    {bill.deliveryEstimate && <div><dt>Distance · {bill.deliveryEstimate.basis}</dt><dd>{bill.deliveryEstimate.distanceKm.toFixed(2)} km</dd></div>}
     <div><dt>Total payable</dt><dd>{money(bill.total)}</dd></div>
   </dl>;
 }

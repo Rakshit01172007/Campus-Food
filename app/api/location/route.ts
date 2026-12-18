@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { canDeliver, distance, CATALOG, RADIUS, type Address, type Point } from "../../../lib/catalog";
-import { getSession, transact } from "../../../lib/demo-server";
+import { getSession, registeredAccount, transact } from "../../../lib/demo-server";
+import { demoMode, sessionUser } from "../../../lib/supabase-auth";
 
 export const runtime = "nodejs";
 const recentRequests = new Map<string, { until: number; used: number }>();
@@ -22,7 +23,9 @@ export async function GET(request: NextRequest) {
   const key = routing ? process.env.GOOGLE_MAPS_ROUTES_API_KEY : process.env.GOOGLE_MAPS_SERVER_API_KEY;
   if (process.env.CAMPUS_GOOGLE_MAPS_ENABLED !== "true" || !key) return reply({ message: "Google location services are unavailable. Choose a map pin or saved address." }, 503);
   const token = request.cookies.get("campus_demo_session")?.value;
-  const actorId = await transact(db => getSession(db, token)?.actor?.id);
+  const providerToken = !demoMode() ? request.cookies.get("campus_auth_session")?.value : undefined;
+  const user = providerToken ? await sessionUser(providerToken) : null;
+  const actorId = await transact(db => user ? registeredAccount(db, user).actor.id : getSession(db, token)?.actor?.id);
   if (!actorId) return reply({ message: "Sign in to use Google address search or route estimates." }, 401);
   const query = input.get("query")?.trim() || "";
   const coordinates = point(input.get("lat"), input.get("lng"));
